@@ -5,6 +5,7 @@
 
   const MIX_KEY = 'agySupplierMixConfig'
   const LAST_SELECTION_KEY = 'agySupplierLastSelection'
+  const MAX_SYNC_MARKDOWN_CHARS = 128 * 1024
   const MAX_ATTACH_IMAGES = 4
   const MAX_ATTACH_IMAGE_BYTES = 4 * 1024 * 1024
   const CHAT_TOOLS = [
@@ -44,6 +45,7 @@
     lastConversationId: '',
     lastSyncedWorkspace: '',
     hydratedConvs: new Set(),
+    deletedTurns: new Set(),
     historySyncTimers: new Map(),
     historyIdsCache: new Map(),
     uiState: { lastSelection: '', selections: {}, reasoning: {} },
@@ -586,12 +588,37 @@
       state.historySyncTimers.set(clean, t)
     }
   }
+  // Retain only IDs until the sidecar confirms removal, including across reloads.
+  function queuedDeletes(convId, addId = '', confirmed = []) {
+    const key = `agySupplierDeleteQueue:${convId}`
+    const pending = new Set()
+    try {
+      const saved = JSON.parse(localStorage.getItem(key) || '[]')
+      if (Array.isArray(saved)) for (const id of saved) pending.add(id)
+    } catch {}
+    if (addId) pending.add(addId)
+    const before = pending.size
+    for (const id of confirmed) pending.delete(id)
+    for (const id of pending) state.deletedTurns.add(`${convId}:${id}`)
+    if (addId || before !== pending.size) {
+      try {
+        if (pending.size) localStorage.setItem(key, JSON.stringify([...pending]))
+        else localStorage.removeItem(key)
+      } catch {}
+    }
+    return pending
+  }
   function requestHistoryFromSidecar(convId = conversationId()) {
     const clean = String(convId || '').trim()
     if (!clean || isLandingRoute(clean) || !/^[a-zA-Z0-9_-]{1,120}$/.test(clean)) return
     if (state.hydratedConvs.has(clean) || !ensureBindings()) return
     state.hydratedConvs.add(clean)
-    try { globalThis.__agySupplierBridge(JSON.stringify({ type: 'loadHistory', conversationId: clean })) } catch {}
+    try {
+      for (const requestId of queuedDeletes(clean)) {
+        globalThis.__agySupplierBridge(JSON.stringify({ type: 'deleteHistoryTurn', conversationId: clean, requestId }))
+      }
+      globalThis.__agySupplierBridge(JSON.stringify({ type: 'loadHistory', conversationId: clean }))
+    } catch { state.hydratedConvs.delete(clean) }
   }
   function readHistoryIds(key = historyKey()) {
     try {
@@ -836,7 +863,7 @@
       .agy-supplier-meta b{color:var(--foreground,inherit);opacity:.75;font-size:11px}
       .agy-supplier-body{padding:2px 2px 0;font-size:14px;line-height:1.68;overflow-wrap:anywhere;user-select:text}
       .agy-supplier-body[data-error]{color:var(--error,#dc2626);white-space:pre-wrap}
-      .agy-supplier-body p{margin:0 0 .55em}
+      .agy-supplier-body p,.agy-supplier-chunk{margin:0 0 .55em}
       .agy-supplier-body p:last-child{margin-bottom:0}
       .agy-supplier-body h1,.agy-supplier-body h2,.agy-supplier-body h3,.agy-supplier-body h4,.agy-supplier-body h5,.agy-supplier-body h6{margin:.8em 0 .35em;font-weight:600;line-height:1.35}
       .agy-supplier-body h1{font-size:1.25em}.agy-supplier-body h2{font-size:1.15em}.agy-supplier-body h3,.agy-supplier-body h4{font-size:1.05em}.agy-supplier-body h5,.agy-supplier-body h6{font-size:1em;opacity:.9}
@@ -1491,7 +1518,7 @@
     }
     let work = String(text || '')
     work = work.replace(/(`+)([^`\n]+?)\1/g, (_, _ticks, code) => hold(`<code>${escapeHtml(code)}</code>`))
-    work = work.replace(/\[([^\]\n]+)\]\(((?:[^()\n]+|\([^()\n]*\))+)\)/g, (full, label, rawTarget) => {
+    work = work.replace(/\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (full, label, rawTarget) => {
       const url = normalizeLinkTarget(rawTarget)
       if (!url) return full
       return hold(buildLinkHtml(formatInlineLabel(label), url))
@@ -1752,6 +1779,62 @@
       .finally(() => { state.nativeCountInflight.delete(convId) })
   }
 
+  // The host can unmount a turn when the user switches conversations. Cache
+  // the visible prefix on the actual body, not on the persistent turn object.
+  const streamViews = new WeakMap()
+  function paintStream(body, answer, delta) {
+    let view = streamViews.get(body)
+    const raw = answer.length > MAX_SYNC_MARKDOWN_CHARS
+    if (!view || view.raw !== raw || view.tail.parentElement !== body || view.length + delta.length !== answer.length) {
+      const tail = document.createElement('span')
+      tail.style.whiteSpace = 'pre-wrap'
+      const caret = document.createElement('span')
+      caret.className = 'agy-supplier-caret'
+      body.replaceChildren(tail, caret)
+      view = { tail, raw, length: 0, line: 0, settled: 0, fence: '' }
+      streamViews.set(body, view)
+    }
+    let boundary = view.settled
+    if (!raw) {
+      // Examine each finished line once. Only commit blank-line boundaries
+      // outside a code fence, or the end of the matching fence itself.
+      for (let end = answer.indexOf('\n', view.length); end !== -1; end = answer.indexOf('\n', end + 1)) {
+        const line = answer.slice(view.line, end).trim()
+        view.line = end + 1
+        if (view.fence) {
+          if (line.startsWith(view.fence) && /^(?:`+|~+)$/.test(line)) {
+            view.fence = ''
+            boundary = view.line
+          }
+        } else if (!line) {
+          boundary = view.line
+        } else {
+          view.fence = line.match(/^(?:`{3,}|~{3,})/)?.[0] || ''
+        }
+      }
+    }
+    if (boundary > view.settled) {
+      const part = answer.slice(view.settled, boundary)
+      if (part.trim()) {
+        const block = document.createElement('div')
+        block.className = 'agy-supplier-chunk'
+        if (part.length <= 32 * 1024) block.innerHTML = renderMarkdown(part)
+        else {
+          block.style.whiteSpace = 'pre-wrap'
+          block.textContent = part
+        }
+        body.insertBefore(block, view.tail)
+      }
+      view.settled = boundary
+      view.tail.textContent = answer.slice(boundary)
+    } else if (view.length && view.tail.firstChild?.nodeType === 3) {
+      view.tail.firstChild.appendData(delta)
+    } else {
+      view.tail.textContent = answer.slice(view.settled)
+    }
+    view.length = answer.length
+  }
+
   function renderTurn(turn, { live = false, convId = conversationId() } = {}) {
     const section = document.createElement('section')
     section.className = 'agy-supplier-turn'
@@ -1881,9 +1964,16 @@
     const runningTool = Array.isArray(turn.tools) ? turn.tools.find(t => t.status === 'running') : null
     if (turn.error) {
       body.setAttribute('data-error', '')
-      body.textContent = diagnostic(turn.error)
+      body.textContent = (turn.answer ? `${turn.answer}\n\n` : '') + diagnostic(turn.error)
+    } else if (turn.pending && turn.answer) {
+      paintStream(body, turn.answer, turn.answer)
     } else if (turn.answer) {
-      body.innerHTML = renderMarkdown(turn.answer)
+      if (turn.stopped || turn.answer.length > MAX_SYNC_MARKDOWN_CHARS) {
+        body.style.whiteSpace = 'pre-wrap'
+        body.textContent = turn.answer
+      } else {
+        body.innerHTML = renderMarkdown(turn.answer)
+      }
     } else if (turn.pending && runningTool) {
       body.textContent = t("正在执行 {0}…", runningTool.name)
     } else if (turn.pending && turn.trace) {
@@ -1891,7 +1981,7 @@
     } else {
       body.textContent = turn.pending ? t("连接中…") : (turn.stopped ? t("已停止") : '')
     }
-    if (turn.pending && !turn.error) {
+    if (turn.pending && !turn.error && !turn.answer) {
       const caret = document.createElement('span')
       caret.className = 'agy-supplier-caret'
       body.appendChild(caret)
@@ -1951,7 +2041,8 @@
         changed = true
       }
     }
-    if (changed) writeHistory(history, key)
+    // A provisional local interruption must never overwrite a recovered disk answer.
+    if (changed) writeHistory(history, key, { syncDisk: false })
   }
 
   function activePendingForConversation(convId = conversationId()) {
@@ -2246,6 +2337,7 @@
     state.selected = loadSelection(current)
     state.reasoning = loadReasoning(state.selected?.ref)
     reconcileStalePending(current)
+    state.hydratedConvs.delete(current)
     requestHistoryFromSidecar(current)
     syncWorkspaceToSidecar()
     applyTrigger()
@@ -2493,7 +2585,7 @@
     const idx = history.findIndex(t => t.id === requestId)
     if (idx >= 0) {
       history[idx] = { ...history[idx], ...live.turn }
-      writeHistory(history, key)
+      writeHistory(history, key, { syncDisk: false })
     }
     live.lastWrite = Date.now()
   }
@@ -2989,6 +3081,7 @@
       type: 'complete',
       requestId: id,
       conversationId: targetConvId,
+      turnMeta: { prompt, at: now, label: turn.label, nativeCountAtSend: turn.nativeCountAtSend, imageCount: totalImages },
       ref: selected.ref,
       reasoning,
       locale,
@@ -3099,21 +3192,28 @@
       requestHistoryFromSidecar(conversationId())
       return true
     },
-    hydrateHistory(convId, diskTurns, selectedRef = '') {
+    hydrateHistory(convId, diskTurns, selectedRef = '', deleted = []) {
       const targetConvId = String(convId || '').trim()
       if (!targetConvId) return false
       state.hydratedConvs.add(targetConvId)
       const key = historyKeyFor(targetConvId)
       const localTurns = readHistory(key)
+      const hidden = id => state.deletedTurns.has(`${targetConvId}:${id}`)
+      queuedDeletes(targetConvId, '', deleted)
+      for (const id of deleted) state.deletedTurns.add(`${targetConvId}:${id}`)
       const byId = new Map()
       for (const dt of (Array.isArray(diskTurns) ? diskTurns : [])) {
-        if (dt && typeof dt === 'object' && dt.id) byId.set(dt.id, { ...dt })
+        if (dt?.id && !hidden(dt.id)) byId.set(dt.id, { ...dt })
       }
-      for (const lt of localTurns) {
-        if (!lt || typeof lt !== 'object' || !lt.id) continue
-        const prev = byId.get(lt.id)
-        if (!prev || lt.pending || (!prev.answer && lt.answer) || String(lt.answer || '').length >= String(prev.answer || '').length) {
-          byId.set(lt.id, lt)
+      const complete = t => t && !t.pending && !t.error && !t.stopped && Boolean(t.answer)
+      for (const local of localTurns) {
+        if (!local?.id || hidden(local.id)) continue
+        const disk = byId.get(local.id)
+        // A terminal host snapshot wins over a stale draft, even when shorter.
+        if (complete(disk)) continue
+        if (!disk || complete(local) || state.pending.has(local.id) ||
+            (disk.pending && (local.answer || '').length >= (disk.answer || '').length)) {
+          byId.set(local.id, local)
         }
       }
       const merged = [...byId.values()].sort((a, b) => Number(a.at || 0) - Number(b.at || 0))
@@ -3123,7 +3223,22 @@
           if (!turn.error && !turn.stopped) turn.error = "连接已中断或页面已刷新，请求未完成"
         }
       }
-      if (merged.length) writeHistory(merged, key, { syncDisk: false })
+      // syncTurns inserts missing rows, so invalidate only rows actually changed.
+      for (const local of localTurns) {
+        const next = byId.get(local.id)
+        if (next === local) continue
+        if (!next || !next.pending) {
+          clearRequestTimers(local.id)
+          state.pending.delete(local.id)
+          state.requestConversations.delete(local.id)
+          state.liveTurns.delete(local.id)
+        }
+        if (targetConvId === conversationId() && (!next || local.answer !== next.answer ||
+            local.error !== next.error || !!local.pending !== !!next.pending || !!local.stopped !== !!next.stopped)) {
+          document.querySelector(`[data-agy-supplier-turn="${safeEscape(local.id)}"]`)?.remove()
+        }
+      }
+      if (merged.length || localTurns.length) writeHistory(merged, key, { syncDisk: false })
       if (selectedRef) {
         try {
           if (!localStorage.getItem(selectionKeyFor(targetConvId))) localStorage.setItem(selectionKeyFor(targetConvId), selectedRef)
@@ -3146,7 +3261,7 @@
       let live = state.liveTurns.get(requestId)
       if (!live) {
         const stored = readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)
-        if (!stored) return false
+        if (!stored?.pending) return false
         live = { convId: targetConvId, turn: { ...stored }, lastWrite: 0 }
         state.liveTurns.set(requestId, live)
       }
@@ -3160,10 +3275,7 @@
         const body = document.querySelector(`[data-agy-supplier-turn="${safeEscape(requestId)}"] .agy-supplier-body`)
         if (body) {
           const shouldScroll = isNearBottom()
-          body.innerHTML = renderMarkdown(live.turn.answer)
-          const caret = document.createElement('span')
-          caret.className = 'agy-supplier-caret'
-          body.appendChild(caret)
+          paintStream(body, live.turn.answer, text || '')
           if (shouldScroll) scrollConversationToBottom()
         }
       }
@@ -3175,7 +3287,7 @@
       let live = state.liveTurns.get(requestId)
       if (!live) {
         const stored = readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)
-        if (!stored) return false
+        if (!stored?.pending) return false
         live = { convId: targetConvId, turn: { ...stored }, lastWrite: 0 }
         state.liveTurns.set(requestId, live)
       }
@@ -3227,7 +3339,7 @@
       let live = state.liveTurns.get(requestId)
       if (!live) {
         const stored = readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)
-        if (!stored) return false
+        if (!stored?.pending) return false
         live = { convId: targetConvId, turn: { ...stored }, lastWrite: 0 }
         state.liveTurns.set(requestId, live)
       }
@@ -3317,7 +3429,7 @@
       syncComposerGenerating()
       return true
     },
-    stopped(requestId, convId) {
+    stopped(requestId, convId, snapshot) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
       if (!state.pending.has(requestId) && !live) return false
@@ -3327,8 +3439,8 @@
       const now = Date.now()
       const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
       const patch = { pending: false, error: null, stopped: true, durationMs: Math.max(0, now - storedAt) }
-      if (live?.turn?.answer) patch.answer = live.turn.answer
-      if (live?.turn?.trace) patch.trace = live.turn.trace
+      if (snapshot?.answer || live?.turn?.answer) patch.answer = snapshot?.answer || live.turn.answer
+      if (snapshot?.trace || live?.turn?.trace) patch.trace = snapshot?.trace || live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       else if (live?.thinkStartAt) patch.thinkMs = Math.max(1, now - live.thinkStartAt)
       updateTurn(requestId, patch, targetConvId)
@@ -3336,7 +3448,7 @@
       syncComposerGenerating()
       return true
     },
-    error(requestId, message, convId) {
+    error(requestId, message, convId, snapshot) {
       const targetConvId = convId || state.requestConversations.get(requestId) || conversationId()
       const live = state.liveTurns.get(requestId)
       if (!state.pending.has(requestId) && !live) return false
@@ -3346,8 +3458,8 @@
       const now = Date.now()
       const storedAt = live?.startedAt || live?.turn?.at || readHistory(historyKeyFor(targetConvId)).find(t => t.id === requestId)?.at || now
       const patch = { pending: false, error: String(message || "供应商调用失败"), stopped: false, durationMs: Math.max(0, now - storedAt) }
-      if (live?.turn?.answer) patch.answer = live.turn.answer
-      if (live?.turn?.trace) patch.trace = live.turn.trace
+      if (snapshot?.answer || live?.turn?.answer) patch.answer = snapshot?.answer || live.turn.answer
+      if (snapshot?.trace || live?.turn?.trace) patch.trace = snapshot?.trace || live.turn.trace
       if (live?.turn?.thinkMs) patch.thinkMs = live.turn.thinkMs
       updateTurn(requestId, patch, targetConvId)
       state.liveTurns.delete(requestId)
@@ -3708,7 +3820,11 @@
       const id = del.getAttribute('data-agy-supplier-delete')
       const key = historyKey()
       const next = readHistory(key).filter(item => item.id !== id)
-      writeHistory(next, key)
+      const convId = conversationId()
+      queuedDeletes(convId, id)
+      writeHistory(next, key, { syncDisk: false })
+      state.hydratedConvs.delete(convId)
+      requestHistoryFromSidecar(convId)
       document.querySelector(`[data-agy-supplier-turn="${safeEscape(id)}"]`)?.remove()
       syncTurns()
       return
@@ -3915,10 +4031,10 @@
     reasoning: (id, text, convId) => hostApi.reasoning(id, text, convId),
     toolEvent: (id, ev, convId) => hostApi.toolEvent(id, ev, convId),
     heartbeat: (id, convId, statusText) => hostApi.heartbeat(id, convId, statusText),
-    stopped: (id, convId) => hostApi.stopped(id, convId),
+    stopped: (id, convId, snapshot) => hostApi.stopped(id, convId, snapshot),
     complete: (id, text, convId, trace) => hostApi.complete(id, text, convId, trace),
-    error: (id, message, convId) => hostApi.error(id, message, convId),
-    hydrateHistory: (convId, turns, selectedRef) => hostApi.hydrateHistory(convId, turns, selectedRef),
+    error: (id, message, convId, snapshot) => hostApi.error(id, message, convId, snapshot),
+    hydrateHistory: (convId, turns, selectedRef, deleted) => hostApi.hydrateHistory(convId, turns, selectedRef, deleted),
   }
   state.lastConversationId = conversationId()
   state.mixConfig = loadMixConfigLocal()

@@ -219,7 +219,7 @@ function isPublicResultUrl(value) {
 function unwrapBingUrl(rawUrl) {
   try {
     const u = new URL(rawUrl)
-    if (u.hostname === 'www.bing.com' && u.pathname.startsWith('/ck/a')) {
+    if ((u.hostname === 'www.bing.com' || u.hostname === 'cn.bing.com') && u.pathname.startsWith('/ck/a')) {
       const encoded = u.searchParams.get('u') || ''
       if (encoded.startsWith('a1') && encoded.length > 2) {
         const b64 = encoded.slice(2).replace(/-/g, '+').replace(/_/g, '/')
@@ -288,6 +288,30 @@ export function parseDuckDuckGoResults(html, maxResults = 6) {
   return results
 }
 
+async function fetchSearchFollowingSafeRedirects(startUrl, { headers, signal, fetchFn, maxHops = 3 }) {
+  let current = new URL(startUrl)
+  let res
+  for (let hop = 0; hop <= maxHops; hop++) {
+    res = await fetchFn(current.href, { headers, signal, redirect: 'manual' })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers?.get?.('location')
+      if (location) {
+        if (hop === maxHops) break
+        const nextUrl = new URL(location, current.href)
+        if (!['http:', 'https:'].includes(nextUrl.protocol) || isBlockedWebHost(nextUrl.hostname)) {
+          await res.body?.cancel?.().catch(() => {})
+          throw new Error(`安全策略拦截：重定向到内网或本地地址 (${nextUrl.hostname})`)
+        }
+        await res.body?.cancel?.().catch(() => {})
+        current = nextUrl
+        continue
+      }
+    }
+    break
+  }
+  return res
+}
+
 export async function webSearch({ query, maxResults = 6, timeoutMs = 12_000, fetchFn = proxyAwareFetch } = {}) {
   const q = String(query || '').trim()
   if (!q) throw new Error('query 不能为空')
@@ -305,7 +329,7 @@ export async function webSearch({ query, maxResults = 6, timeoutMs = 12_000, fet
   const errors = []
   try {
     const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(q)}&mkt=zh-CN`
-    const res = await fetchFn(bingUrl, { headers, signal: signalFor(3), redirect: 'manual' })
+    const res = await fetchSearchFollowingSafeRedirects(bingUrl, { headers, signal: signalFor(3), fetchFn })
     if (res.ok) {
       const html = await res.text()
       const results = parseBingResults(html, limit)
@@ -320,7 +344,7 @@ export async function webSearch({ query, maxResults = 6, timeoutMs = 12_000, fet
 
   try {
     const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`
-    const res = await fetchFn(ddgUrl, { headers, signal: signalFor(2), redirect: 'manual' })
+    const res = await fetchSearchFollowingSafeRedirects(ddgUrl, { headers, signal: signalFor(2), fetchFn })
     if (res.ok) {
       const html = await res.text()
       const results = parseDuckDuckGoResults(html, limit)
@@ -335,7 +359,7 @@ export async function webSearch({ query, maxResults = 6, timeoutMs = 12_000, fet
 
   try {
     const wikiUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(q)}&limit=${limit}&format=json`
-    const res = await fetchFn(wikiUrl, { headers, signal: signalFor(1), redirect: 'manual' })
+    const res = await fetchSearchFollowingSafeRedirects(wikiUrl, { headers, signal: signalFor(1), fetchFn })
     if (res.ok) {
       const arr = JSON.parse(await res.text())
       const titles = Array.isArray(arr?.[1]) ? arr[1] : []

@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { buildMixPolicyMessage, loadMixConfig, saveMixConfig, syncExecutorRuleFile } from '../mix_settings.mjs'
+import { buildMixPolicyMessage, loadMixConfig, normalizeMixConfig, pickMixConfigPatch, saveMixConfig, syncExecutorRuleFile } from '../mix_settings.mjs'
 
 const HOOK_PATH = fileURLToPath(new URL('../../../hooks/mix_policy_hook.mjs', import.meta.url))
 
@@ -32,6 +32,23 @@ function runHook(inputObj, envOverrides) {
 }
 
 describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
+  it('clamps positive callTimeoutMs values and omits unset or invalid timeouts', () => {
+    assert.equal(normalizeMixConfig({ callTimeoutMs: 150_000 }).callTimeoutMs, 150_000)
+    assert.equal(normalizeMixConfig({ callTimeoutMs: 1000 }).callTimeoutMs, 5000)
+    assert.equal(normalizeMixConfig({ callTimeoutMs: 999_999 }).callTimeoutMs, 300_000)
+    assert.equal(normalizeMixConfig({ callTimeoutMs: '12345.9' }).callTimeoutMs, 12_345)
+    assert.equal(Object.hasOwn(normalizeMixConfig({}), 'callTimeoutMs'), false)
+    for (const callTimeoutMs of [null, 0, '', -1, 'invalid', Infinity]) {
+      assert.equal(Object.hasOwn(normalizeMixConfig({ callTimeoutMs }), 'callTimeoutMs'), false)
+    }
+  })
+
+  it('keeps explicit callTimeoutMs overrides and resets in config patches', () => {
+    assert.deepEqual(pickMixConfigPatch({ callTimeoutMs: 150_000 }), { callTimeoutMs: 150_000 })
+    assert.deepEqual(pickMixConfigPatch({ callTimeoutMs: 0 }), { callTimeoutMs: 0 })
+    assert.deepEqual(pickMixConfigPatch({ callTimeoutMs: undefined }), {})
+  })
+
   it('persists mix config and builds redacted autonomous policy directives', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mix-'))
     const store = path.join(tmp, 'mix-settings.json')
@@ -51,6 +68,8 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     const msg = buildMixPolicyMessage(saved, catalog)
     assert.match(msg, /glm-5\.3/)
     assert.match(msg, /supplier_parallel/)
+    assert.match(msg, /165 秒/)
+    assert.match(msg, /quorum/)
     assert.match(msg, /自行判断/)
     assert.equal(msg.includes('sk-never-leak'), false)
 
@@ -180,6 +199,9 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     assert.match(content, /思考强度：`high`/)
     assert.match(content, /reasoning: "high"/)
     assert.match(content, /supplier_agent_run/)
+    assert.match(content, /supplier_agent_start/)
+    assert.match(content, /supplier_agent_wait/)
+    assert.match(content, /timeoutMs: 150000/)
 
     saveMixConfig({ orchestratorExecutorReasoning: '' }, store, { rulePath })
     const noEffortContent = fs.readFileSync(rulePath, 'utf8')

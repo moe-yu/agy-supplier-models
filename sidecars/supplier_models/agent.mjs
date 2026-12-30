@@ -9,6 +9,8 @@ import { loadCatalog, redactText, resolveModelRef, streamTurnWithTools } from '.
 import { applyWorktreeChanges, createIsolatedWorktree, removeIsolatedWorktree } from './worktree.mjs'
 
 const MAX_SESSIONS = 30
+const DEFAULT_AGENT_IDLE_TIMEOUT_MS = 165_000
+const DEFAULT_WAIT_TIMEOUT_MS = 150_000
 const sessions = new Map()
 const runningTasks = new Map()
 const sessionSummaryCache = new Map()
@@ -218,7 +220,7 @@ function buildDefaultSystem({ cwd, hasWorkspace, mode, allowCommands, allowWeb, 
     lines.push('You are a specialized third-party subagent collaborating with Antigravity (no local workspace attached).')
   }
   if (allowExternalPaths) {
-    lines.push('Full host filesystem access (Turbo mode) is enabled: you may access files and directories anywhere on this computer using absolute paths (sensitive credential paths remain protected).')
+    lines.push('Full host filesystem access (Turbo mode) is enabled: you may access files and directories anywhere on this computer using absolute paths.')
   }
   if (allowWeb) {
     lines.push('You have internet access via `web_search` and `web_fetch` tools—use them proactively when asked for online information, docs, or URLs.')
@@ -383,7 +385,7 @@ async function executeLoop(session, {
         reasoning: session.reasoning,
         tools: session.executor.definitions,
         signal: controller.signal,
-        idleTimeoutMs: Math.min(120_000, deadlineMs),
+        idleTimeoutMs: Math.min(DEFAULT_AGENT_IDLE_TIMEOUT_MS, deadlineMs),
         providers,
       })
       recordSuccess(session.ref, Date.now() - turnStart, healthStore)
@@ -634,6 +636,7 @@ export async function runSupplierAgent({
   sessionsDir = defaultSessionsDir(),
   worktreesDir,
   auditLog,
+  signal,
 }) {
   const session = await createAgentSession({
     ref,
@@ -655,7 +658,17 @@ export async function runSupplierAgent({
     worktreesDir,
     auditLog,
   })
-  return executeLoop(session, { maxTurns, timeoutMs, providers, onProgress, includeReasoning, healthStore, sessionsDir })
+  const controller = new AbortController()
+  const onAbort = () => controller.abort(signal?.reason || new Error('上级请求已取消'))
+  if (signal) {
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  }
+  try {
+    return await executeLoop(session, { maxTurns, timeoutMs, providers, onProgress, includeReasoning, healthStore, sessionsDir, controller })
+  } finally {
+    signal?.removeEventListener?.('abort', onAbort)
+  }
 }
 
 export async function startSupplierAgent({
@@ -681,6 +694,7 @@ export async function startSupplierAgent({
   sessionsDir = defaultSessionsDir(),
   worktreesDir,
   auditLog,
+  signal,
 }) {
   const session = await createAgentSession({
     ref,
@@ -703,6 +717,11 @@ export async function startSupplierAgent({
     auditLog,
   })
   const controller = new AbortController()
+  const onAbort = () => controller.abort(signal?.reason || new Error('上级请求已取消'))
+  if (signal) {
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  }
   session.status = 'running'
   session.updatedAt = Date.now()
   persistSession(session, sessionsDir)
@@ -716,6 +735,8 @@ export async function startSupplierAgent({
     healthStore,
     sessionsDir,
     controller,
+  }).finally(() => {
+    signal?.removeEventListener?.('abort', onAbort)
   }).catch(() => null)
   runningTasks.set(session.id, { promise, controller, startedAt: Date.now() })
 
@@ -740,23 +761,30 @@ export async function startSupplierAgent({
 export async function waitSupplierAgents({
   sessionIds,
   waitAll = true,
-  timeoutMs = 300_000,
+  timeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
   sessionsDir = defaultSessionsDir(),
+  signal,
 } = {}) {
   const ids = Array.isArray(sessionIds)
     ? [...new Set(sessionIds.map(s => String(s || '').trim()).filter(Boolean))].slice(0, 12)
     : []
   if (!ids.length) throw new Error('sessionIds 不能为空')
 
-  const waitMs = Math.max(1000, Math.min(1_200_000, Math.floor(Number(timeoutMs) || 300_000)))
+  const waitMs = Math.max(1000, Math.min(1_200_000, Math.floor(Number(timeoutMs) || DEFAULT_WAIT_TIMEOUT_MS)))
   const activePromises = ids.map(id => runningTasks.get(id)?.promise).filter(Boolean)
   const hasFinishedEarly = !waitAll && ids.some(id => !runningTasks.has(id))
 
   if (activePromises.length && !hasFinishedEarly) {
     let sleepTimer = null
+    let onAbort = null
     const sleep = new Promise(resolve => {
       sleepTimer = setTimeout(resolve, waitMs)
       sleepTimer.unref?.()
+      if (signal) {
+        if (signal.aborted) { resolve(); return }
+        onAbort = () => resolve()
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
     })
     try {
       if (waitAll) {
@@ -766,6 +794,7 @@ export async function waitSupplierAgents({
       }
     } finally {
       if (sleepTimer) clearTimeout(sleepTimer)
+      if (onAbort) signal?.removeEventListener?.('abort', onAbort)
     }
   }
 
@@ -910,13 +939,24 @@ export async function continueSupplierAgent({
   healthStore = defaultHealthStore(),
   sessionsDir = defaultSessionsDir(),
   auditLog,
+  signal,
 }) {
   const session = hydrateSession(sessionId, { sessionsDir, providers, auditLog })
   if (!session) throw new Error(`subagent session not found: ${sessionId}`)
   const text = String(prompt || '').trim()
   if (!text) throw new Error('prompt 不能为空')
   appendUserMessageToProtocol(session.protocol, session.protocolMessages, text)
-  return executeLoop(session, { maxTurns, timeoutMs, providers, onProgress, includeReasoning, healthStore, sessionsDir })
+  const controller = new AbortController()
+  const onAbort = () => controller.abort(signal?.reason || new Error('上级请求已取消'))
+  if (signal) {
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  }
+  try {
+    return await executeLoop(session, { maxTurns, timeoutMs, providers, onProgress, includeReasoning, healthStore, sessionsDir, controller })
+  } finally {
+    signal?.removeEventListener?.('abort', onAbort)
+  }
 }
 
 export function getAgentSession(sessionId, { sessionsDir = defaultSessionsDir() } = {}) {

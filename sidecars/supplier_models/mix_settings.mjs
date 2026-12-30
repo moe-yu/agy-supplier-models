@@ -25,6 +25,7 @@ export function buildExecutorRuleMarkdown(mixCfg) {
     '',
     '执行规范：',
     `1. 对于需要扫描目录、阅读多个文件、检索代码、编写/修改代码或运行命令的任务，由你负责规划拆解与最终审核，并**主动优先**通过 MCP 服务 \`agy-supplier-models_supplier_models\` 的 \`supplier_agent_run\`（或多个独立子任务并发用 \`supplier_agent_start\` + \`supplier_agent_wait\` + \`supplier_agent_merge\`）将具体执行委派给 \`ref: "${ref}"\`（只读查看/调研传 \`mode: "read_only"\`，修改代码传 \`mode: "workspace_write"\`，不传 \`cwd\` 默认跟随当前工作区${reasoningArg}）。`,
+    '   - 预计可能超过 2 分钟的任务（如多文件扫描、深度分析、重构），优先使用 `supplier_agent_start` 异步启动，再用 `supplier_agent_wait` 分段等待。每次 wait 传 `timeoutMs: 150000` 或更小的值，未完成则继续 wait，以避开 Antigravity 宿主 180 秒同步 MCP 超时上限。',
     '2. 简单事实问答、纯文字对话或单步闲聊可直接回答，无需强行委派。',
     '3. 若该模型冷却或调用失败，可先调 `supplier_list_models` 换用其他健康模型或回退原生工具，并在回复中简要说明。',
     '4. 防套娃：若当前环境无 `agy-supplier-models_supplier_models` MCP 工具或本身已处于受委派子任务，请直接完成本职工作。',
@@ -148,6 +149,7 @@ export function pickMixConfigPatch(data) {
     ...(typeof data.swarmMix === 'boolean' ? { swarmMix: data.swarmMix } : {}),
     ...(data.chatToolsMode ? { chatToolsMode: String(data.chatToolsMode) } : {}),
     ...(data.maxChatToolTurns !== undefined ? { maxChatToolTurns: data.maxChatToolTurns } : {}),
+    ...(data.callTimeoutMs !== undefined ? { callTimeoutMs: data.callTimeoutMs } : {}),
     ...(typeof data.defaultWorkspace === 'string' ? { defaultWorkspace: data.defaultWorkspace } : {}),
     ...(typeof data.followHostPermissions === 'boolean' ? { followHostPermissions: data.followHostPermissions } : {}),
     ...(typeof data.allowExternalPaths === 'boolean' ? { allowExternalPaths: data.allowExternalPaths } : {}),
@@ -155,6 +157,9 @@ export function pickMixConfigPatch(data) {
     ...(typeof data.orchestratorPlanner === 'string' ? { orchestratorPlanner: data.orchestratorPlanner } : {}),
     ...(typeof data.orchestratorExecutor === 'string' ? { orchestratorExecutor: data.orchestratorExecutor } : {}),
     ...(typeof data.orchestratorExecutorReasoning === 'string' ? { orchestratorExecutorReasoning: data.orchestratorExecutorReasoning } : {}),
+    ...(typeof data.chatEnableSubagents === 'boolean' ? { chatEnableSubagents: data.chatEnableSubagents } : {}),
+    ...(typeof data.chatEnableMcp === 'boolean' ? { chatEnableMcp: data.chatEnableMcp } : {}),
+    ...(Array.isArray(data.mcpDisabledServers) ? { mcpDisabledServers: data.mcpDisabledServers } : {}),
     ...(Array.isArray(data.blindReviewPreferred) ? { blindReviewPreferred: data.blindReviewPreferred } : {}),
     ...(Array.isArray(data.swarmPreferred) ? { swarmPreferred: data.swarmPreferred } : {}),
     ...(Array.isArray(data.excludeFromAutoMix) ? { excludeFromAutoMix: data.excludeFromAutoMix } : {}),
@@ -169,6 +174,13 @@ export function clampChatToolTurns(raw) {
   return Math.max(1, Math.min(MAX_CHAT_TOOL_TURNS_CEILING, Math.floor(n)))
 }
 
+export function clampCallTimeoutMs(raw) {
+  if (raw === undefined || raw === null || raw === '') return 0
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return Math.max(5000, Math.min(300_000, Math.floor(n)))
+}
+
 function cleanRefList(raw) {
   if (!Array.isArray(raw)) return []
   return [...new Set(raw.map(s => String(s || '').trim()).filter(Boolean))]
@@ -179,7 +191,9 @@ export function normalizeMixConfig(raw) {
   const blindReviewPreferred = cleanRefList(raw?.blindReviewPreferred)
   const swarmPreferred = cleanRefList(raw?.swarmPreferred)
   const excludeFromAutoMix = cleanRefList(raw?.excludeFromAutoMix)
+  const mcpDisabledServers = cleanRefList(raw?.mcpDisabledServers)
   const maxChatToolTurns = clampChatToolTurns(raw?.maxChatToolTurns)
+  const callTimeoutMs = clampCallTimeoutMs(raw?.callTimeoutMs)
   const defaultWorkspace = typeof raw?.defaultWorkspace === 'string' ? raw.defaultWorkspace.trim() : ''
   const orchestratorPlanner = typeof raw?.orchestratorPlanner === 'string' ? raw.orchestratorPlanner.trim() : ''
   const orchestratorExecutor = typeof raw?.orchestratorExecutor === 'string' ? raw.orchestratorExecutor.trim() : ''
@@ -189,6 +203,9 @@ export function normalizeMixConfig(raw) {
     swarmMix: Boolean(raw?.swarmMix),
     chatToolsMode: CHAT_TOOLS_MODES.has(mode) ? mode : 'web_readonly',
     updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
+    ...(typeof raw?.chatEnableSubagents === 'boolean' ? { chatEnableSubagents: raw.chatEnableSubagents } : {}),
+    ...(typeof raw?.chatEnableMcp === 'boolean' ? { chatEnableMcp: raw.chatEnableMcp } : {}),
+    ...(mcpDisabledServers.length ? { mcpDisabledServers } : {}),
     ...(typeof raw?.followHostPermissions === 'boolean' ? { followHostPermissions: raw.followHostPermissions } : {}),
     ...(typeof raw?.allowExternalPaths === 'boolean' ? { allowExternalPaths: raw.allowExternalPaths } : {}),
     ...(typeof raw?.orchestratorWorktree === 'boolean' ? { orchestratorWorktree: raw.orchestratorWorktree } : {}),
@@ -196,6 +213,7 @@ export function normalizeMixConfig(raw) {
     ...(orchestratorExecutor ? { orchestratorExecutor } : {}),
     ...(orchestratorExecutorReasoning ? { orchestratorExecutorReasoning } : {}),
     ...(maxChatToolTurns ? { maxChatToolTurns } : {}),
+    ...(callTimeoutMs ? { callTimeoutMs } : {}),
     ...(defaultWorkspace ? { defaultWorkspace } : {}),
     ...(blindReviewPreferred.length ? { blindReviewPreferred } : {}),
     ...(swarmPreferred.length ? { swarmPreferred } : {}),
@@ -293,6 +311,7 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
   if (cfg.blindReviewMix) {
     lines.push(
       '1. 【并发盲评混合启用】面对复杂架构设计、Code Review、疑难排障、多方案权衡、高风险改动或对比评审类请求时，请主动从中挑选 2–3 个互补的第三方模型，调用 `supplier_parallel` 并发盲评（或 `supplier_ask` 专项对照），交叉去重后由你做最终裁决并落盘。简单事实问答或单行机械操作无需强行触发。',
+      '  - `supplier_parallel` / `supplier_ask` 默认超时已调至 165 秒（在宿主 180 秒 MCP 限制内），调用重推理模型时可在 `supplier_parallel` 中设置 `quorum` 达标早停。',
     )
     if (validBlind.length) {
       lines.push(

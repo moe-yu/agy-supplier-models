@@ -12,7 +12,7 @@ import { localeExpression, readPreferredLocale } from './i18n.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
-const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|worktree\.mjs|ssh_sync\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
+const CORE_FILES = /^(?:main\.mjs|injector\.mjs|provider\.mjs|mix_settings\.mjs|health\.mjs|history_store\.mjs|web_tools\.mjs|agent\.mjs|agent_tools\.mjs|supplier_ops\.mjs|mcp_client\.mjs|worktree\.mjs|ssh_sync\.mjs|runtime\.js|i18n(?:-[a-z-]+)?\.mjs|package\.json)$/i
 
 export function snapshotCoreFiles(dir = here) {
   const out = {}
@@ -127,13 +127,14 @@ code.row-val{font-family:ui-monospace,Consolas,monospace;font-size:11px;word-bre
 <section class="sec"><div id="statusMain" class="kv-list muted">读取状态中…</div></section>
 <section class="sec"><div id="mixBox"></div></section>
 <section class="sec"><div class="head"><h2 id="orchTitle">外接执行与权限</h2><span id="hostPermBadge" class="conn">…</span></div><div id="orchBox"></div></section>
+<section class="sec"><div class="head"><h2 id="mcpTitle">外部 MCP 桥接</h2><button id="refreshMcp" type="button" class="btn">刷新连接</button></div><div id="mcpList" class="muted">未发现外部 MCP</div></section>
 <section class="sec"><div class="head"><h2 id="healthTitle">模型状态</h2><div class="btns"><button id="probeAll" type="button" class="btn">全部测速</button><button id="resetHealth" type="button" class="btn">重置状态</button></div></div><div id="probeNote" class="muted note-line"></div><div id="healthList"></div></section>
 <section class="sec"><div class="head"><h2 id="sessionTitle">协作记录</h2></div><div id="sessionList" class="muted">暂无记录</div></section>
 </main><script>
 const { locale, t, diagnostic } = ${localeExpression(preferredLocale)}
 document.documentElement.lang = locale
 document.title = t('供应商模型控制台')
-for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#statusMain": "读取状态中…", "#orchTitle": "外接执行与权限", "#healthTitle": "模型状态", "#probeAll": "全部测速", "#resetHealth": "重置状态", "#sessionTitle": "协作记录", "#sessionList": "暂无记录"})) {
+for (const [selector, label] of Object.entries({"#panelTitle": "供应商模型控制台", "#statusMain": "读取状态中…", "#orchTitle": "外接执行与权限", "#mcpTitle": "外部 MCP 桥接", "#refreshMcp": "刷新连接", "#mcpList": "未发现外部 MCP", "#healthTitle": "模型状态", "#probeAll": "全部测速", "#resetHealth": "重置状态", "#sessionTitle": "协作记录", "#sessionList": "暂无记录"})) {
   document.querySelector(selector).textContent = t(label)
 }
 const statusLabel = value => value == null ? '' : t(value)
@@ -522,7 +523,7 @@ async function tick(force = false) {
   try {
     const d = await (await fetch('/api/status', { cache: 'no-store' })).json()
     const nowMin = Math.floor(Date.now() / 60000)
-    const sig = JSON.stringify([d.version, d.cdpState, d.installedPages, d.activeWorkspace, d.remoteContext, d.models, d.lastRequest, d.lastError, d.mixConfig, d.effectivePermissions, d.catalog, d.health, d.sessions, sshSyncNoteText, nowMin])
+    const sig = JSON.stringify([d.version, d.cdpState, d.installedPages, d.activeWorkspace, d.remoteContext, d.models, d.lastRequest, d.lastError, d.mixConfig, d.mcpServers, d.effectivePermissions, d.catalog, d.health, d.sessions, sshSyncNoteText, nowMin])
     if (!force && sig === lastSig) return
     lastSig = sig
 
@@ -561,6 +562,8 @@ async function tick(force = false) {
       const mixNodes = [
         makeSwitch('blindReviewMix', t("交叉复核"), t("复杂任务自动找其他模型一起把关"), Boolean(mix.blindReviewMix)),
         makeSwitch('swarmMix', t("蜂群协作"), t("开蜂群时自动让外接模型参与分工"), Boolean(mix.swarmMix)),
+        makeSwitch('chatEnableSubagents', t("直连子代理编排"), t("外接模型直连时可调用其他模型与子 Agent"), mix.chatEnableSubagents !== false),
+        makeSwitch('chatEnableMcp', t("直连外部 MCP"), t("外接模型直连时自动桥接本机与其他插件 MCP"), mix.chatEnableMcp !== false),
         makeToolsRow(mix.chatToolsMode || 'web_readonly'),
         makeMaxTurnsRow(mix.maxChatToolTurns === -1 ? -1 : (mix.maxChatToolTurns || 30)),
         makeWorkspaceRow(mix.defaultWorkspace || ''),
@@ -578,6 +581,7 @@ async function tick(force = false) {
       document.getElementById('mixBox').replaceChildren(...mixNodes)
     }
     renderOrchestrator(d)
+    renderMcp(d)
     renderHealth(d)
     renderSessions(d)
   } catch (e) {
@@ -587,6 +591,71 @@ async function tick(force = false) {
     document.getElementById('statusMain').replaceChildren(el('div', 'err', t("状态读取失败：") + (e?.message || e)))
   }
 }
+function renderMcp(d) {
+  const box = document.getElementById('mcpList')
+  const list = Array.isArray(d.mcpServers) ? d.mcpServers : []
+  const mix = d.mixConfig || {}
+  const disabledSet = new Set(Array.isArray(mix.mcpDisabledServers) ? mix.mcpDisabledServers : [])
+  if (!list.length) {
+    box.replaceChildren(el('div', 'muted', t("未发现外部 MCP（可在 ~/.gemini/config/mcp_config.json 添加）")))
+    return
+  }
+  const nodes = []
+  for (const s of list) {
+    const row = el('div', 'model-row')
+    const left = el('div', 'model-name')
+    const dotCls = s.disabled ? '' : (s.status === 'connected' ? 'ok' : (s.status === 'error' ? 'bad' : 'warn'))
+    left.append(el('span', 'dot' + (dotCls ? ' ' + dotCls : '')), el('span', '', s.key))
+    const right = el('div', 'btns')
+    const statusText = s.disabled
+      ? t("已停用")
+      : (s.status === 'connected'
+        ? (s.toolsCount + t(" 工具"))
+        : (s.status === 'error' ? t("失败") : t("待连接")))
+    const badgeCls = s.disabled ? '' : (s.status === 'connected' ? 'ok' : (s.status === 'error' ? 'bad' : 'warn'))
+    const badge = el('span', 'badge' + (badgeCls ? ' ' + badgeCls : ''), statusText)
+    if (s.lastError) badge.title = s.lastError
+    const toggleBtn = el('button', 'btn', s.disabled ? t("启用") : t("停用"))
+    toggleBtn.type = 'button'
+    toggleBtn.addEventListener('click', async () => {
+      toggleBtn.disabled = true
+      try {
+        const next = new Set(disabledSet)
+        if (s.disabled) next.delete(s.key)
+        else next.add(s.key)
+        await postApi('/api/mix', { mcpDisabledServers: [...next] })
+        await tick(true)
+      } catch (e) {
+        document.getElementById('probeNote').textContent = t("更新失败：") + e.message
+      } finally {
+        toggleBtn.disabled = false
+      }
+    })
+    right.append(badge, toggleBtn)
+    row.append(left, right)
+    nodes.push(row)
+    if (s.lastError && !s.disabled) {
+      nodes.push(el('div', 'muted', s.lastError.slice(0, 140)))
+    }
+  }
+  box.replaceChildren(...nodes)
+}
+document.getElementById('refreshMcp').addEventListener('click', async () => {
+  const btn = document.getElementById('refreshMcp')
+  const note = document.getElementById('probeNote')
+  btn.disabled = true
+  note.textContent = t("正在刷新外部 MCP 连接…")
+  try {
+    const res = await postApi('/api/mcp/refresh', {})
+    const okCount = (res.mcpServers || []).filter(s => s.status === 'connected').length
+    note.textContent = t("MCP 刷新完成：") + okCount + '/' + (res.mcpServers || []).length + t(" 已连接")
+    await tick(true)
+  } catch (e) {
+    note.textContent = t("MCP 刷新失败：") + e.message
+  } finally {
+    btn.disabled = false
+  }
+})
 document.getElementById('probeAll').addEventListener('click', async () => {
   if (probing) return
   probing = true
@@ -710,6 +779,10 @@ if (isMain) {
       app.api('/api/health/reset', data => {
         const health = resetHealth(String(data?.ref || ''))
         return { ok: true, health }
+      }, 'POST')
+      app.api('/api/mcp/refresh', async () => {
+        const mcpServers = await injector.refreshMcp()
+        return { ok: true, mcpServers }
       }, 'POST')
       app.api('/api/session/detail', data => {
         const session = getAgentSession(String(data?.sessionId || ''))

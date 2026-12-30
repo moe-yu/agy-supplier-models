@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { appendToolRoundToProtocol, compactProtocolToolOutputs } from './agent.mjs'
 import { createToolExecutor } from './agent_tools.mjs'
 import { defaultHealthStore, recordFailure, recordSuccess } from './health.mjs'
-import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, saveConversationHistory, saveUiState } from './history_store.mjs'
+import { defaultHistoryDir, defaultUiStatePath, loadConversationHistory, loadUiState, mergeWindowHistory, saveTurnSnapshot, deleteHistoryTurn, removedTurnIds, saveUiState } from './history_store.mjs'
 import {
   defaultActiveWorkspacePath,
   defaultHostConfigPath,
@@ -25,6 +25,8 @@ import {
 } from './mix_settings.mjs'
 import { cleanImages, formatProtocolMessages, loadCatalog, publicCatalog, resolveModelRef, streamCompletion, streamTurnWithTools } from './provider.mjs'
 import { parseSshRemoteUri, resolveSshRemoteContext, tryValidateSshHost } from './ssh_sync.mjs'
+import { createMcpBridge } from './mcp_client.mjs'
+import { createDirectSupplierTools } from './supplier_ops.mjs'
 
 import { createLocale, defaultLocalConfigPath, normalizePreferredLocale, renderSupplierRuntime, runtimeSourceHash } from './i18n.mjs'
 
@@ -380,7 +382,7 @@ export function openLocalLink(rawUrl, { platform = process.platform, spawnImpl =
   }
 }
 
-function buildChatSystem(baseSystem, executor) {
+function buildChatSystem(baseSystem, executor, { hasSubagents = false, mcpServerNames = [] } = {}) {
   const parts = [baseSystem || 'You are a helpful assistant answering inside the Antigravity chat box through a custom supplier model.']
   if (executor.allowWeb) {
     parts.push('You have live internet access via `web_search` and `web_fetch`. Use them whenever the user asks for current events, online docs, URLs, or facts you need to verify.')
@@ -392,14 +394,20 @@ function buildChatSystem(baseSystem, executor) {
       : 'You have read-only workspace inspection tools (`list_dir`, `find_files`, `search_files`, `read_file`) inside this workspace.')
   }
   if (executor.allowExternalPaths) {
-    parts.push('Full host filesystem access (Turbo mode) is enabled: in addition to the current workspace, you may read/write/edit/delete files and list/search directories anywhere on this computer using absolute paths. However, internal Antigravity config/credential paths (~/.gemini/config, ~/.gemini/antigravity, ~/.ssh, ~/.aws) are hard-blocked by security policy—if blocked, do NOT retry with other tools or shell commands; inform the user directly.')
+    parts.push('Full host filesystem access (Turbo mode) is enabled: in addition to the current workspace, you may read/write/edit/delete files and list/search directories anywhere on this computer using absolute paths.')
   } else if (!executor.hasWorkspace) {
     parts.push('No workspace folder is currently bound, so local file/command tools are unavailable; tell the user to open a project folder in Antigravity or set a default workspace in the Supplier Models Console to enable local read/write tools.')
+  }
+  if (hasSubagents) {
+    parts.push('You have multi-model & subagent orchestration tools (`supplier_list_models`, `supplier_ask`, `supplier_parallel`, `supplier_agent_run`, `supplier_agent_start`, `supplier_agent_wait`, `supplier_agent_status`, `supplier_agent_continue`, `supplier_agent_merge`, `supplier_agent_cancel`). Use `supplier_parallel` for multi-model cross-review, and `supplier_agent_start` + `supplier_agent_wait` (+ `supplier_agent_merge` with `isolateWorktree: true`) for parallel coding tasks.')
+  }
+  if (mcpServerNames.length) {
+    parts.push(`External MCP tools from [${mcpServerNames.join(', ')}] are bridged with \`mcp__<server>__<tool>\` names—call them directly whenever relevant.`)
   }
   if (executor.hasLocalTools) {
     parts.push('When referencing local files, folders, or generated outputs on disk in your reply, provide clickable Markdown links using `file:///` (for example `[output.mp4](file:///C:/path/to/output.mp4)`), and do NOT wrap the Markdown link itself in backticks.')
   }
-  parts.push('Never claim you cannot access the internet or files when these tools are provided—call the tools directly.')
+  parts.push('Never claim you cannot access the internet, files, subagents, or MCP tools when these tools are provided—call the tools directly.')
   return parts.join('\n')
 }
 
@@ -417,7 +425,22 @@ export function createSupplierInjector({
   historyDir = defaultHistoryDir(),
   uiStatePath = defaultUiStatePath(),
   auditLog,
+  mcpBridge,
+  mcpUserConfigPath,
+  mcpPluginsDir,
+  enableMcpBridge,
 } = {}) {
+  const hasExplicitMcpPaths = mcpUserConfigPath !== undefined || mcpPluginsDir !== undefined
+  const shouldEnableBridge = enableMcpBridge !== undefined
+    ? Boolean(enableMcpBridge)
+    : (hasExplicitMcpPaths || portFile === defaultPortFile())
+  const bridge = mcpBridge !== undefined
+    ? mcpBridge
+    : (shouldEnableBridge ? createMcpBridge({
+        userConfigPath: mcpUserConfigPath,
+        pluginsDir: mcpPluginsDir,
+        log,
+      }) : null)
   const sockets = new Map()
   const catalogSignature = new Map()
   const mixSignature = new Map()
@@ -563,15 +586,20 @@ export function createSupplierInjector({
       }
       return
     }
-    if (payload.type === 'saveHistory') {
-      saveConversationHistory(payload.conversationId, payload.turns, historyDir)
+    if (payload.type === 'saveHistory' || payload.type === 'deleteHistoryTurn') {
+      try {
+        if (payload.type === 'deleteHistoryTurn') deleteHistoryTurn(payload.conversationId, payload.requestId, historyDir)
+        else mergeWindowHistory(payload.conversationId, payload.turns, historyDir)
+      } catch { note('供应商会话历史写入失败') }
       return
     }
     if (payload.type === 'loadHistory') {
       const cid = String(payload.conversationId || '').slice(0, 120)
       const turns = loadConversationHistory(cid, historyDir)
+      let removed = []
+      try { removed = removedTurnIds(cid, historyDir) } catch { note('供应商删除记录读取失败') }
       const ui = loadUiState(uiStatePath)
-      await evaluate(entry, `globalThis.__agySupplierHost?.hydrateHistory?.(${JSON.stringify(cid)}, ${JSON.stringify(turns)}, ${JSON.stringify(ui.selections?.[cid] || '')}) ?? null`).catch(() => {})
+      await evaluate(entry, `globalThis.__agySupplierHost?.hydrateHistory?.(${JSON.stringify(cid)}, ${JSON.stringify(turns)}, ${JSON.stringify(ui.selections?.[cid] || '')}, ${JSON.stringify(removed)}) ?? null`).catch(() => {})
       return
     }
     if (payload.type === 'saveUiState') {
@@ -695,6 +723,42 @@ export function createSupplierInjector({
     let flushChain = Promise.resolve()
     let finished = false
 
+    // The full answer is owned here, not by the page. A stalled UI must not
+    // prevent the current snapshot or the terminal message reaching disk.
+    const meta = payload.turnMeta || {}
+    const tools = new Map()
+    let checkpointTimer = null
+    let thinkingAt = 0
+    let thinkMs = 0
+    const persist = (terminal = null) => {
+      clearTimeout(checkpointTimer)
+      checkpointTimer = null
+      if (!convId) return false
+      try {
+        return saveTurnSnapshot(convId, {
+          id, ref, label: meta.label || ref, effort: reqState.reasoning,
+          prompt: meta.prompt ?? messages.at(-1)?.content ?? '', at: meta.at || reqState.startedAt,
+          nativeCountAtSend: meta.nativeCountAtSend, imageCount: meta.imageCount,
+          answer, trace: reasoningFull, tools: [...tools.values()],
+          thinkMs: thinkMs || (thinkingAt ? Date.now() - thinkingAt : undefined),
+          ...(terminal ? { durationMs: Date.now() - reqState.startedAt, ...terminal } : { pending: true }),
+        }, historyDir)
+      } catch {
+        note('供应商回复未能保存到磁盘')
+        return false
+      }
+    }
+    const checkpoint = () => {
+      if (finished || checkpointTimer) return
+      checkpointTimer = setTimeout(() => persist(), 1500)
+      checkpointTimer.unref?.()
+    }
+    const deliver = async expression => {
+      const received = await evaluate(entry, expression).catch(() => 0)
+      reqState.delivery = received ? 'accepted' : 'failed'
+      if (!received) note('供应商回复未获窗口确认')
+    }
+
     const flushChunks = () => {
       flushTimer = null
       const d = pendingDelta
@@ -721,18 +785,24 @@ export function createSupplierInjector({
     const pushDelta = delta => {
       if (!delta) return
       answer += delta
+      if (thinkingAt && !thinkMs) thinkMs = Math.max(1, Date.now() - thinkingAt)
+      checkpoint()
       pendingDelta += delta
       scheduleFlush()
     }
     const pushReasoning = delta => {
       if (!delta) return
       reasoningFull += delta
+      if (!thinkingAt) thinkingAt = Date.now()
+      checkpoint()
       reqState.reasoningChars = reasoningFull.length
       pendingReasoning += delta
       scheduleFlush()
     }
 
     const emitToolEvent = async ev => {
+      if (tools.size < 60 || tools.has(ev.id)) tools.set(ev.id, ev)
+      checkpoint()
       flushChunks()
       await flushChain.catch(() => {})
       await evaluate(entry, `globalThis.__agySupplierHost?.toolEvent?.(${JSON.stringify(id)}, ${JSON.stringify(ev)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
@@ -793,6 +863,39 @@ export function createSupplierInjector({
           || parseWorkspacePath(localDefaultWs)
           || ''
         const perms = resolveEffectivePermissions(mixCfg, { hostConfigPath })
+        const enableSubagents = mixCfg.chatEnableSubagents !== false
+        const enableMcp = Boolean(bridge) && mixCfg.chatEnableMcp !== false
+        const extraTools = []
+        if (enableSubagents) {
+          extraTools.push(...createDirectSupplierTools({
+            getProviders: getCatalog,
+            healthStore,
+            mixStore,
+            activeWorkspaceStore,
+            hostConfigPath,
+            auditLog,
+            defaultCwd: cwd,
+            defaultAllowExternalPaths: perms.allowExternalPaths,
+            allowWriteSubagents: toolsMode === 'full',
+            allowCommandSubagents: toolsMode === 'full',
+            signal: controller.signal,
+          }))
+        }
+        const mcpServerNames = new Set()
+        if (enableMcp) {
+          try {
+            const mcpTools = await bridge.getExtraTools({
+              disabledServers: mixCfg.mcpDisabledServers || [],
+              signal: controller.signal,
+            })
+            for (const item of mcpTools) {
+              extraTools.push(item)
+              if (item.serverKey) mcpServerNames.add(item.serverKey)
+            }
+          } catch (err) {
+            note(`MCP 桥接加载失败：${err?.message || err}`)
+          }
+        }
         let executor = null
         try {
           executor = createToolExecutor({
@@ -803,9 +906,10 @@ export function createSupplierInjector({
             allowExternalPaths: perms.allowExternalPaths,
             redact,
             auditLog,
+            extraTools,
           })
         } catch {
-          executor = createToolExecutor({ cwd: '', mode: 'read_only', allowCommands: false, allowWeb: true, allowExternalPaths: false, redact, auditLog })
+          executor = createToolExecutor({ cwd: '', mode: 'read_only', allowCommands: false, allowWeb: true, allowExternalPaths: false, redact, auditLog, extraTools })
         }
 
         if (toolsMode === 'full' && !executor.hasWorkspace && !executor.allowExternalPaths) {
@@ -815,7 +919,10 @@ export function createSupplierInjector({
         const provider = resolveModelRef(ref, providers)
         let protocolMessages = formatProtocolMessages(messages, provider.protocol)
         let imagesStripped = false
-        const systemPrompt = buildChatSystem(baseSystem, executor)
+        const systemPrompt = buildChatSystem(baseSystem, executor, {
+          hasSubagents: enableSubagents,
+          mcpServerNames: [...mcpServerNames],
+        })
         let retryEmpty = false
         let canRetryEmpty = true
         let needsAnswer = false
@@ -943,7 +1050,7 @@ export function createSupplierInjector({
           for (const tc of res.toolCalls) {
             const evId = `${turn}_${tc.id || tc.name}`
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: 'running' })
-            const result = await executor.execute(tc.name, tc.arguments)
+            const result = await executor.execute(tc.name, tc.arguments, { signal: controller.signal })
             await emitToolEvent({ id: evId, name: tc.name, args: tc.arguments, status: result.ok ? 'ok' : 'error', summary: result.summary })
             toolResults.push({ id: tc.id, name: tc.name, ok: result.ok, output: result.output })
           }
@@ -996,31 +1103,42 @@ export function createSupplierInjector({
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
       pendingDelta = ''
       pendingReasoning = ''
+      reqState.saved = persist({})
+      reqState.delivery = 'pending'
+      const modelMs = Date.now() - reqState.startedAt
+      recordSuccess(ref, modelMs, healthStore)
+      lastRequest = { ...reqState, status: 'ok', ms: modelMs, chars: answer.length }
       await flushChain.catch(() => {})
-      recordSuccess(ref, Date.now() - reqState.startedAt, healthStore)
-      await evaluate(entry, `globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}) ? 1 : 0`).catch(() => {})
-      lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'ok', chars: answer.length }
+      await deliver(`globalThis.__agySupplierHost?.complete(${JSON.stringify(id)}, ${JSON.stringify(answer)}, ${JSON.stringify(convId)}, ${JSON.stringify(reasoningFull)}) ? 1 : 0`)
+      const problem = !reqState.saved ? '模型已返回，但未能确认历史保存'
+        : reqState.delivery !== 'accepted' ? '回复已保存，但未获窗口确认；重新打开会话可恢复' : ''
+      if (lastRequest?.id === id) {
+        lastRequest = { ...lastRequest, delivery: reqState.delivery, ...(problem ? { error: problem } : {}) }
+      }
     } catch (error) {
       finished = true
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null }
       pendingDelta = ''
       pendingReasoning = ''
-      await flushChain.catch(() => {})
       const reasonMsg = controller.signal.reason?.message || ''
       const userStopped = controller.signal.aborted && reasonMsg === '用户停止生成'
+      const rawErr = error?.name === 'AbortError' ? (reasonMsg || error.message) : (error?.message || error)
+      const message = userStopped ? '' : redact(rawErr || '供应商调用失败')
+      reqState.saved = persist(userStopped ? { stopped: true } : { error: message })
+      const partial = JSON.stringify({ answer, trace: reasoningFull })
+      await flushChain.catch(() => {})
       if (userStopped) {
-        await evaluate(entry, `globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+        await deliver(`globalThis.__agySupplierHost?.stopped(${JSON.stringify(id)}, ${JSON.stringify(convId)}, ${partial}) ? 1 : 0`)
         lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'stopped', chars: answer.length }
       } else {
-        const rawErr = error?.name === 'AbortError' ? (reasonMsg || error.message || '请求已取消或超时') : (error?.message || error)
-        const message = redact(rawErr)
         recordFailure(ref, message, healthStore)
-        await evaluate(entry, `globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, ${JSON.stringify(message)}, ${JSON.stringify(convId)}) ? 1 : 0`).catch(() => {})
+        await deliver(`globalThis.__agySupplierHost?.error(${JSON.stringify(id)}, ${JSON.stringify(message)}, ${JSON.stringify(convId)}, ${partial}) ? 1 : 0`)
         lastRequest = { ...reqState, ms: Date.now() - reqState.startedAt, status: 'error', error: message }
       }
     } finally {
       clearTimeout(timeout)
       clearInterval(heartbeatTimer)
+      clearTimeout(checkpointTimer)
       entry.aborts.delete(id)
       entry.requestMeta.delete(id)
     }
@@ -1121,6 +1239,12 @@ export function createSupplierInjector({
   const timer = setInterval(() => void tick(), pollIntervalMs)
   timer.unref?.()
   void tick()
+  if (bridge) {
+    const initialMix = loadMixConfig(mixStore)
+    if (initialMix.chatEnableMcp !== false) {
+      void bridge.getExtraTools({ disabledServers: initialMix.mcpDisabledServers || [], waitBudgetMs: 0 }).catch(() => {})
+    }
+  }
 
   return {
     setCatalog() { catalogPushRevision++; void tick() },
@@ -1165,10 +1289,19 @@ export function createSupplierInjector({
         entry.requestMeta.clear()
         setTimeout(() => { try { entry.cdp.close() } catch {} }, 40).unref?.()
       }
+      try { bridge?.closeAll?.() } catch {}
       sockets.clear()
       catalogSignature.clear()
       mixSignature.clear()
       installedPages = 0
+    },
+    async refreshMcp() {
+      if (!bridge) return []
+      const mix = loadMixConfig(mixStore)
+      if (mix.chatEnableMcp !== false) {
+        await bridge.getExtraTools({ disabledServers: mix.mcpDisabledServers || [], forceRefresh: true })
+      }
+      return bridge.status({ disabledServers: mix.mcpDisabledServers || [] })
     },
     status() {
       const pub = publicCatalog(getCatalog())
@@ -1185,6 +1318,7 @@ export function createSupplierInjector({
         models: pub.reduce((count, p) => count + p.models.length, 0),
         providers: pub.map(p => ({ id: p.id, name: p.name, protocol: p.protocol, models: p.models.length })),
         mixConfig: mix,
+        mcpServers: bridge ? bridge.status({ disabledServers: mix.mcpDisabledServers || [] }) : [],
         hostPermissions: effectivePermissions.host,
         effectivePermissions,
         lastRequest,

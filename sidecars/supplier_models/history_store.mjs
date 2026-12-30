@@ -22,7 +22,7 @@ function safeConvFile(historyDir, convId) {
   return join(historyDir, `${clean}.json`)
 }
 
-function atomicWriteJson(filePath, data) {
+function atomicWriteJson(filePath, data, strict = false) {
   const dir = dirname(filePath)
   mkdirSync(dir, { recursive: true })
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`
@@ -30,8 +30,9 @@ function atomicWriteJson(filePath, data) {
   try {
     writeFileSync(tmp, payload, 'utf8')
     renameSync(tmp, filePath)
-  } catch {
+  } catch (error) {
     try { unlinkSync(tmp) } catch {}
+    if (strict) throw error
     writeFileSync(filePath, payload, 'utf8')
   }
 }
@@ -57,32 +58,41 @@ export function compactTurns(turns) {
     if (typeof turn.thinkMs === 'number') out.thinkMs = turn.thinkMs
     if (Array.isArray(turn.tools) && turn.tools.length) out.tools = turn.tools.slice(0, 60)
     if (Array.isArray(turn.images) && turn.images.length) out.imageCount = turn.images.length
+    else if (Number.isSafeInteger(turn.imageCount) && turn.imageCount > 0) out.imageCount = turn.imageCount
     else if (typeof turn.imageCount === 'number' && turn.imageCount > 0) out.imageCount = turn.imageCount
     return out
   }).filter(t => t.id)
 }
 
-export function loadConversationHistory(convId, historyDir = defaultHistoryDir()) {
-  const file = safeConvFile(historyDir, convId)
-  if (!file || !existsSync(file)) return []
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'))
-    return compactTurns(parsed)
-  } catch {
-    return []
-  }
+// Do not treat a failed read as an empty history when updating a single turn.
+function readRows(file) {
+  if (!existsSync(file)) return []
+  const rows = JSON.parse(readFileSync(file, 'utf8'))
+  if (!Array.isArray(rows)) throw new Error('Invalid conversation history')
+  return rows
 }
 
-export function saveConversationHistory(convId, turns, historyDir = defaultHistoryDir()) {
+export function loadConversationHistory(convId, historyDir = defaultHistoryDir()) {
+  const file = safeConvFile(historyDir, convId)
+  if (!file) return []
+  try { return compactTurns(readRows(file)) } catch { return [] }
+}
+
+export function saveConversationHistory(convId, turns, historyDir = defaultHistoryDir(), strict = false) {
   const file = safeConvFile(historyDir, convId)
   if (!file) return []
   const compact = compactTurns(turns)
   if (!compact.length) {
-    try { if (existsSync(file)) unlinkSync(file) } catch {}
+    try { if (existsSync(file)) unlinkSync(file) } catch (error) { if (strict) throw error }
     return []
   }
+  const isNew = !existsSync(file)
+  try { atomicWriteJson(file, compact, strict) } catch (error) {
+    if (strict) throw error
+    return []
+  }
+  if (!isNew) return compact
   try {
-    atomicWriteJson(file, compact)
     const files = readdirSync(historyDir)
       .filter(f => f.endsWith('.json'))
       .map(f => {
@@ -95,6 +105,54 @@ export function saveConversationHistory(convId, turns, historyDir = defaultHisto
     }
   } catch {}
   return compact
+}
+
+// Retain only recent deletion IDs (never message text). A stale window may
+// send its previous full history after a delete, even after a sidecar restart.
+export function removedTurnIds(convId, dir = defaultHistoryDir()) {
+  return readRows(join(dir, '.removed-turns')).filter(row => row.convId === convId).map(row => row.id)
+}
+
+export function deleteHistoryTurn(convId, id, dir = defaultHistoryDir()) {
+  const file = safeConvFile(dir, convId)
+  if (!file || !id) return
+  const rows = readRows(file)
+  const journal = join(dir, '.removed-turns')
+  const removed = readRows(journal).filter(row => row.convId !== convId || row.id !== id)
+  removed.push({ convId, id })
+  atomicWriteJson(journal, removed.slice(-2048), true)
+  saveConversationHistory(convId, rows.filter(t => t.id !== id), dir, true)
+}
+
+// One synchronous read/merge/rename per update, serialized by the sidecar event loop.
+// A browser save is a merge, not a replacement of other windows' newer turns.
+function mergeRows(convId, changes, dir, fromHost) {
+  const file = safeConvFile(dir, convId)
+  if (!file) return false
+  const removed = new Set(removedTurnIds(convId, dir))
+  const rows = new Map(compactTurns(readRows(file)).filter(t => !removed.has(t.id)).map(t => [t.id, t]))
+  let changed = false
+  for (const next of compactTurns(changes)) {
+    if (removed.has(next.id)) continue
+    const old = rows.get(next.id)
+    if (old) {
+      if (!old.pending && !old.error && !old.stopped && old.answer) continue
+      if (!fromHost && (next.pending || next.error || next.stopped)) continue
+      if (next.pending && (!old.pending || old.answer.length > next.answer.length)) continue
+    }
+    rows.set(next.id, next)
+    changed = true
+  }
+  if (changed) saveConversationHistory(convId, [...rows.values()].sort((a, b) => a.at - b.at), dir, true)
+  return changed
+}
+
+export function saveTurnSnapshot(convId, turn, dir = defaultHistoryDir()) {
+  return mergeRows(convId, [turn], dir, true)
+}
+
+export function mergeWindowHistory(convId, turns, dir = defaultHistoryDir()) {
+  return mergeRows(convId, turns, dir, false)
 }
 
 export function loadUiState(uiStatePath = defaultUiStatePath()) {

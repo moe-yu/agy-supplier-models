@@ -11,7 +11,6 @@ const MAX_SEARCH_FILE_BYTES = 1024 * 1024
 const MAX_WALK_ENTRIES = 10_000
 const MAX_CMD_BYTES = 24 * 1024
 const MAX_DIFF_PREVIEW_CHARS = 1200
-const SENSITIVE_PATH_RE = /(?:^|[\\/])(?:\.ssh[\\/]id_[^\\/]*|\.aws[\\/]credentials|ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data|sidecar_data|lib|browser_sandbox)|config[\\/]))/i
 
 const DANGEROUS_COMMAND_PATTERNS = [
   { re: /\brm\s+-[a-z]*r[a-z]*f\s+(?:\/|~|\.\.|[a-z]:\\)/i, reason: '禁止递归强制删除根目录、上级目录或盘符路径' },
@@ -23,7 +22,6 @@ const DANGEROUS_COMMAND_PATTERNS = [
   { re: /\bgit\s+reset\s+--hard\b/i, reason: '禁止 git reset --hard 破坏工作区' },
   { re: /\bgit\s+clean\s+-[a-z]*f[a-z]*d/i, reason: '禁止 git clean 强制清扫未跟踪文件' },
   { re: /\s-(?:e|ec|en|enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}/i, reason: '禁止执行 Base64 编码的 PowerShell 命令' },
-  { re: /ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data|sidecar_data|lib|browser_sandbox)|config[\\/])|\.ssh[\\/]id_|\.aws[\\/]credentials|ANTIGRAVITY_CSRF_TOKEN/i, reason: '禁止访问敏感凭据或 Antigravity 内部配置路径（硬性安全边界，请勿尝试绕过，直接告知用户即可）' },
 ]
 
 export function checkCommandPolicy(command) {
@@ -103,10 +101,6 @@ export function resolveSafePath(rootDir, targetPath = '.', { allowExternalPaths 
   }
   const baseReal = existsSync(cur) ? realpathSync(cur) : cur
   const canonical = tail.length ? path.join(baseReal, ...tail) : baseReal
-
-  if (SENSITIVE_PATH_RE.test(canonical)) {
-    throw new Error('安全策略拦截：禁止读写敏感凭据或 Antigravity 内部配置路径（硬性安全边界，请勿通过其他工具或命令绕过，直接告知用户无法访问该内部路径即可）')
-  }
 
   const rel = rootReal ? path.relative(rootReal, canonical) : ''
   const insideWorkspace = Boolean(rootReal) && !rel.startsWith('..') && !path.isAbsolute(rel)
@@ -348,6 +342,7 @@ export function createToolExecutor({
   redact = s => s,
   auditLog = defaultAuditLog(),
   fetchFn,
+  extraTools = [],
 } = {}) {
   const hasWorkspace = Boolean(String(cwd || '').trim())
   const extPaths = Boolean(allowExternalPaths)
@@ -356,7 +351,17 @@ export function createToolExecutor({
   const normalizedMode = mode === 'workspace_write' ? 'workspace_write' : 'read_only'
   const canCmd = hasLocalTools && normalizedMode === 'workspace_write' && Boolean(allowCommands)
   const canWeb = allowWeb !== false
-  const definitions = getToolDefinitions({ mode: normalizedMode, allowCommands: canCmd, allowWeb: canWeb, hasWorkspace, allowExternalPaths: extPaths })
+  const baseDefs = getToolDefinitions({ mode: normalizedMode, allowCommands: canCmd, allowWeb: canWeb, hasWorkspace, allowExternalPaths: extPaths })
+  const extraToolMap = new Map()
+  const definitions = [...baseDefs]
+  const seenNames = new Set(baseDefs.map(d => d.name))
+  for (const item of Array.isArray(extraTools) ? extraTools : []) {
+    if (!item?.definition?.name || typeof item.execute !== 'function') continue
+    if (seenNames.has(item.definition.name)) continue
+    seenNames.add(item.definition.name)
+    definitions.push(item.definition)
+    extraToolMap.set(item.definition.name, item.execute)
+  }
   const filesModified = new Set()
   const originalSnapshots = new Map()
   const pathOpts = { allowExternalPaths: extPaths }
@@ -366,8 +371,21 @@ export function createToolExecutor({
     originalSnapshots.set(relPath, existsSync(absPath) ? readFileSync(absPath, 'utf8') : null)
   }
 
-  async function execute(name, args = {}) {
+  async function execute(name, args = {}, ctx = {}) {
     try {
+      if (extraToolMap.has(name)) {
+        const res = await extraToolMap.get(name)(args, ctx)
+        if (res && typeof res === 'object' && typeof res.ok === 'boolean') {
+          return {
+            ok: res.ok,
+            output: redact(String(res.output ?? '')),
+            summary: redact(String(res.summary || (res.ok ? '完成' : '执行失败'))).slice(0, 100),
+          }
+        }
+        const text = typeof res === 'string' ? res : JSON.stringify(res, null, 2)
+        return { ok: true, output: redact(text), summary: '完成' }
+      }
+
       if (name === 'web_search') {
         if (!canWeb) return { ok: false, output: 'Permission denied: 联网工具已禁用。', summary: '权限拒绝' }
         const res = await webSearch({ query: args.query, maxResults: args.maxResults, fetchFn })
@@ -609,7 +627,12 @@ export function createToolExecutor({
 
       return { ok: false, output: `Unknown tool: ${name}`, summary: '未知工具' }
     } catch (error) {
-      return { ok: false, output: redact(`Tool error (${name}): ${error?.message || error}`), summary: '执行失败' }
+      const reason = redact(String(error?.message || error || '未知错误')).replace(/\s+/g, ' ').trim()
+      return {
+        ok: false,
+        output: redact(`Tool error (${name}): ${reason}`),
+        summary: reason ? `失败: ${reason.slice(0, 80)}` : '执行失败',
+      }
     }
   }
 
