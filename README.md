@@ -1,3 +1,51 @@
+# 供应商模型直连（社区增强版）
+
+> 基于原项目 [holoiallo/agy-supplier-models](https://github.com/holoiallo/agy-supplier-models)（MIT 协议）维护的社区增强分支（默认分支：`custom`）。感谢原作者及所有贡献者！
+
+## 相比官方原版新增的 6 项增强
+
+1. **直连外部模型桥接外部 MCP 工具**：新增 `mcp_client.mjs` 与控制台「外部 MCP 桥接」开关，直连第三方模型也能直接调用本机及其他插件的 MCP 工具。
+2. **直连外部模型支持子 Agent 编排与并发盲评**：新增 `supplier_ops.mjs`，直连聊天时也可发起 `supplier_parallel` 与子 Agent 任务，点停止时联动取消。
+3. **防丢消息与防删除复活**：后端每 1.5 秒自动 checkpoint 存盘、多窗口历史合并、删除记录日志与中断/报错快照保留。
+4. **超长回复增量流式渲染防卡顿**：流式输出不再每次重绘整段 Markdown。
+5. **国内 `cn.bing.com` 联网搜索修复**：支持 `cn.bing.com` 结果解包与安全重定向跟随。
+6. **Gemini 3/4 官方 `thinkingLevel` 与防截断**：支持 `gemini-4-neon` / `gemini-4-hydrogen` 的 `low / medium / high / xhigh` 官方 `thinkingLevel` 参数，并在启用思考预算时自动抬高 `maxOutputTokens` 避免截断。
+
+## 给新手的一键安装 / 更新提示词
+
+把下面方框里的文字**整段复制**发给你的 Antigravity（没有 Git 也可以直接去 [Releases](https://github.com/moe-yu/agy-supplier-models/releases) 下载压缩包）：
+
+```text
+请帮我从 GitHub 仓库 https://github.com/moe-yu/agy-supplier-models.git（custom 分支）安装或更新 agy-supplier-models 增强版插件，并把我的 agy-powertools 配置收敛成单套外部模型通道。要求全程使用原生工具执行，严禁在任何输出中打印我的 apiKey、token 或私密网关地址。
+
+请按以下步骤操作（自动兼容 macOS/Linux 的 ~/.gemini 与 Windows 的 %USERPROFILE%\.gemini）：
+
+1. 安装或更新 agy-supplier-models：
+   - 如果 ~/.gemini/config/plugins/agy-supplier-models 已经是 git 仓库且指向 moe-yu/agy-supplier-models，直接切到 custom 分支执行 git pull；
+   - 否则先备份旧目录到同级备份目录（如 agy-supplier-models.bak-时间戳，不要删除 plugin_data 里的数据），再执行 git clone -b custom https://github.com/moe-yu/agy-supplier-models.git ~/.gemini/config/plugins/agy-supplier-models；
+   - 若电脑没装 git，则从 https://github.com/moe-yu/agy-supplier-models/releases/latest 下载 zip 压缩包并只把里面的 agy-supplier-models/ 文件夹解压到 ~/.gemini/config/plugins/agy-supplier-models。
+
+2. 收敛 agy-powertools 设置（不改动我的其他设置）：
+   - 使用 agy-powertools/lib/settings.mjs 中的 createSettingsStore().set(...) 原子更新 plugin_data/agy-powertools/settings.json：
+     - 将 externalSubagents 设为 false；
+     - 若 betaAiPredictEffort 或 betaAiEnhanceEffort 当前为 high / xhigh / max，则改为 low。
+
+3. 按我自己的模型补齐共享思考档位白名单（只写双插件交集档位，不要写 off 或 none）：
+   - 使用 agy-powertools/lib/ai-providers-store.mjs 中的 createAiProvidersStore() 读取我已有的供应商和模型；
+   - 对尚无 modelMeta.reasoningEfforts 的推理模型，用 store.upsert({ id, name, protocol, modelMeta }) 补齐（省略 apiKey/baseUrl/models 让 upsert 原样保留，保留已有的 contextWindow 等字段）：
+     - GPT 推理系列（gpt-5/6 等）：["low", "medium", "high", "xhigh"]（o1/o3/o4 用 ["low", "medium", "high"]）
+     - Gemini 4 Neon / Hydrogen：["low", "medium", "high", "xhigh"]（Gemini 4 Carbon/Argon 与 2.5 系列用 ["low", "medium", "high"]，Gemini 3 Flash 系列用 ["minimal", "low", "medium", "high"]）
+     - Claude 3.7/4/5 系列：["low", "medium", "high", "max"]
+     - DeepSeek / Qwen / GLM 等推理模型按常见交集档位补齐；非推理模型（如 gpt-4o、deepseek-chat）不要强加。
+
+4. 验证并汇报：
+   - 在 ~/.gemini/config/plugins/agy-supplier-models/sidecars/supplier_models 目录运行 npm test，确认全部测试通过；
+   - 脱敏核对 settings.json 和 ai-providers.json（确认密钥仍在且配置完整），检查 external_list_workers（已关闭）和 supplier_list_models（正常加载）；
+   - 最后用非常简短、通俗的大白话告诉我：已经装好了、请重启一次 Antigravity，以及重启后怎么点左下角模型菜单选外部模型和「外接执行」。
+```
+
+---
+
 # 供应商模型直连
 
 > **Community companion extension for [agy-powertools](https://github.com/WhiteBr1ck/agy-powertools)** — reuses Powertools' custom provider settings (`ai-providers.json`) to expose third-party supplier models inside Antigravity's native model selector, with hybrid multi-model blind review and tool-use subagents. Listed in the upstream README's community extensions section. Independently maintained by [@holoiallo](https://github.com/holoiallo); not an official agy-powertools or Antigravity project.
