@@ -189,6 +189,47 @@ describe('provider.mjs request building and message normalization', () => {
 
     const gem = buildRequestBody({ protocol: 'gemini', model: 'gemini-2.5' }, [{ role: 'user', content: 'hi' }], 'sys', 'medium')
     assert.deepEqual(gem.generationConfig.thinkingConfig, { thinkingBudget: 8192, includeThoughts: true })
+    assert.equal(gem.generationConfig.maxOutputTokens, 12288)
+
+    const gemHigh = buildRequestBody({ protocol: 'gemini', model: 'gemini-2.5' }, [{ role: 'user', content: 'hi' }], 'sys', 'high')
+    assert.deepEqual(gemHigh.generationConfig.thinkingConfig, { thinkingBudget: 16384, includeThoughts: true })
+    assert.equal(gemHigh.generationConfig.maxOutputTokens, 20480)
+
+    const gemOff = buildRequestBody({ protocol: 'gemini', model: 'gemini-2.5' }, [{ role: 'user', content: 'hi' }], 'sys', 'off')
+    assert.deepEqual(gemOff.generationConfig.thinkingConfig, { thinkingBudget: 0 })
+    assert.equal(gemOff.generationConfig.maxOutputTokens, 8192)
+
+    const gemDefault = buildRequestBody({ protocol: 'gemini', model: 'gemini-2.5' }, [{ role: 'user', content: 'hi' }], 'sys', '')
+    assert.equal('thinkingConfig' in gemDefault.generationConfig, false)
+    assert.equal(gemDefault.generationConfig.maxOutputTokens, 8192)
+
+    const gemProbe = buildRequestBody({ protocol: 'gemini', model: 'gemini-2.5', maxTokens: 16 }, [{ role: 'user', content: 'hi' }], 'sys', '')
+    assert.equal(gemProbe.generationConfig.maxOutputTokens, 16)
+
+    const gem4NeonXhigh = buildRequestBody({ protocol: 'gemini', model: 'gemini-4-neon' }, [{ role: 'user', content: 'hi' }], 'sys', 'xhigh')
+    assert.deepEqual(gem4NeonXhigh.generationConfig.thinkingConfig, { thinkingLevel: 'XHIGH', includeThoughts: true })
+    assert.equal(gem4NeonXhigh.generationConfig.maxOutputTokens, 28672)
+
+    const gem4HydrogenHigh = buildRequestBody({ protocol: 'gemini', model: 'gemini-4-hydrogen' }, [{ role: 'user', content: 'hi' }], 'sys', 'high')
+    assert.deepEqual(gem4HydrogenHigh.generationConfig.thinkingConfig, { thinkingLevel: 'HIGH', includeThoughts: true })
+    assert.equal(gem4HydrogenHigh.generationConfig.maxOutputTokens, 20480)
+
+    const gem3FlashMinimal = buildRequestBody({ protocol: 'gemini', model: 'gemini-3-flash-preview' }, [{ role: 'user', content: 'hi' }], 'sys', 'minimal')
+    assert.deepEqual(gem3FlashMinimal.generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL', includeThoughts: true })
+
+    const gem4NeonOff = buildRequestBody({ protocol: 'gemini', model: 'gemini-4-neon' }, [{ role: 'user', content: 'hi' }], 'sys', 'off')
+    assert.deepEqual(gem4NeonOff.generationConfig.thinkingConfig, { thinkingBudget: 0 })
+    assert.equal(gem4NeonOff.generationConfig.maxOutputTokens, 8192)
+
+    const inferredGem = publicCatalog([{
+      id: 'pgem', name: 'PGem', protocol: 'gemini', baseUrl: 'https://gem.ex.com/v1beta', apiKey: 'k',
+      models: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon'],
+    }])
+    assert.deepEqual(inferredGem[0].models.map(m => [m.model, m.reasoningEfforts]), [
+      ['gemini-4-neon', ['low', 'medium', 'high', 'xhigh']],
+      ['gemini-4-hydrogen', ['low', 'medium', 'high', 'xhigh']],
+      ['gemini-4-carbon', ['low', 'medium', 'high']],
+    ])
   })
 
   it('exposes per-model reasoningEfforts from modelMeta and inference, and sanitizes unsupported effort on request', () => {

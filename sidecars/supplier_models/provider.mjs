@@ -19,6 +19,29 @@ const EFFORT_FALLBACK_ORDER = {
   xhigh: ['max', 'high'],
   max: ['xhigh', 'high'],
 }
+const GEMINI_THINKING_LEVEL_MODEL_RE = /(?:^|\/)gemini-(?:[3-9]|\d{2,}|neon|carbon|hydrogen|argon)(?:$|[._-])/i
+const GEMINI_XHIGH_MODEL_RE = /(?:^|\/)gemini-(?:[4-9]|\d{2,}|neon|carbon|hydrogen|argon)(?:$|[._-])/i
+const GEMINI_THINKING_LEVELS = {
+  minimal: 'MINIMAL',
+  low: 'LOW',
+  medium: 'MEDIUM',
+  high: 'HIGH',
+  xhigh: 'HIGH',
+  max: 'HIGH',
+}
+
+function geminiThinkingConfig(model, effort, budget) {
+  if (!effort) return null
+  if (effort === 'off') return { thinkingBudget: 0 }
+  const modelId = String(model || '').trim()
+  if (GEMINI_THINKING_LEVEL_MODEL_RE.test(modelId)) {
+    const thinkingLevel = ['xhigh', 'max'].includes(effort) && GEMINI_XHIGH_MODEL_RE.test(modelId)
+      ? 'XHIGH'
+      : (GEMINI_THINKING_LEVELS[effort] || 'HIGH')
+    return { thinkingLevel, includeThoughts: true }
+  }
+  return budget ? { thinkingBudget: budget, includeThoughts: true } : null
+}
 
 function cleanReasoning(value) {
   const reasoning = String(value || '').trim().toLowerCase()
@@ -76,6 +99,8 @@ export function inferReasoningEfforts(model, protocol = 'openai') {
   if (/(?:^|[\/_-])claude[-_.]?(?:3\.7|4|sonnet-4|opus-4)/.test(m) || protocol === 'anthropic') {
     return ['low', 'medium', 'high', 'max']
   }
+  if (/(?:^|[\/_-])gemini[-_.]?(?:4[-_.]?)?(?:neon|hydrogen)\b/.test(m)) return ['low', 'medium', 'high', 'xhigh']
+  if (/(?:^|[\/_-])gemini[-_.]?(?:4[-_.]?)?(?:carbon|argon)\b/.test(m)) return ['low', 'medium', 'high']
   if (/(?:^|[\/_-])gemini[-_.]?[234]/.test(m) || protocol === 'gemini') {
     return ['minimal', 'low', 'medium', 'high']
   }
@@ -412,14 +437,13 @@ function bodyFor(provider, messages, system, reasoning = '') {
       ...(budget ? { temperature: 1, thinking: { type: 'enabled', budget_tokens: budget } } : {}),
     }
   }
-  const thinkingConfig = effort === 'off'
-    ? { thinkingBudget: 0 }
-    : (budget ? { thinkingBudget: budget, includeThoughts: true } : null)
+  const baseMax = provider.maxTokens || 8192
+  const thinkingConfig = geminiThinkingConfig(provider.model, effort, budget)
   return {
     contents: formatted,
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
-      maxOutputTokens: provider.maxTokens || 8192,
+      maxOutputTokens: budget ? Math.max(baseMax, budget + 4096) : baseMax,
       ...(thinkingConfig ? { thinkingConfig } : {}),
     },
   }
@@ -913,14 +937,13 @@ function turnBodyFor(provider, messages, system = '', reasoning = '', tools = []
     if (Array.isArray(m?.parts)) return { role: m.role === 'assistant' ? 'model' : (m.role || 'user'), parts: m.parts }
     return { role: m?.role === 'assistant' || m?.role === 'model' ? 'model' : 'user', parts: [{ text: String(m?.content || '') }] }
   })
-  const thinkingConfig = effort === 'off'
-    ? { thinkingBudget: 0 }
-    : (budget ? { thinkingBudget: budget, includeThoughts: true } : null)
+  const baseMax = provider.maxTokens || 8192
+  const thinkingConfig = geminiThinkingConfig(provider.model, effort, budget)
   return {
     contents,
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     generationConfig: {
-      maxOutputTokens: provider.maxTokens || 8192,
+      maxOutputTokens: budget ? Math.max(baseMax, budget + 4096) : baseMax,
       ...(thinkingConfig ? { thinkingConfig } : {}),
     },
     ...(toolDefs.length ? {
