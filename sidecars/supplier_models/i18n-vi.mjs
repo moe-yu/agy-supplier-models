@@ -54,6 +54,8 @@ export const VI = {
   "复杂任务自动找其他模型一起把关": "Tự động nhờ mô hình khác cùng rà soát tác vụ phức tạp",
   "失败": "Thất bại",
   "工具调用 · {0} 次 ({1})": "Lượt gọi công cụ · {0} lượt ({1})",
+  "交叉复核超时（秒）": "Thời gian chờ đánh giá (giây)",
+  "范围 5–300 秒。同步调用建议不超过 150 秒。": "Từ 5 đến 300 giây. Nên đặt tối đa 150 giây cho lệnh đồng bộ.",
   "工具轮次上限": "Giới hạn vòng công cụ",
   "工作目录": "Thư mục làm việc",
   "已停止": "Đã dừng",

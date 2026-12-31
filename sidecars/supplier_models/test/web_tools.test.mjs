@@ -1,8 +1,33 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { createToolExecutor } from '../agent_tools.mjs'
 import { htmlToReadableText, isBlockedWebHost, parseBingResults, parseDuckDuckGoResults, webFetch, webSearch } from '../web_tools.mjs'
 
 describe('web_tools.mjs SSRF guard, Bing/Wiki search, and HTML readable fetch', () => {
+  it('uses the request locale for Bing, fallbacks and page fetches through the executor (#23)', async () => {
+    for (const [locale, market, wiki] of [['en', 'en-US', 'en'], ['vi-VN', 'vi-VN', 'vi'], ['zh-CN', 'zh-CN', 'zh']]) {
+      const requests = []
+      const executor = createToolExecutor({
+        locale,
+        fetchFn: async (url, { headers }) => {
+          const target = new URL(url)
+          requests.push([target, headers['accept-language']])
+          if (target.hostname === 'example.org') return new Response('text', { headers: { 'content-type': 'text/plain' } })
+          if (target.hostname.endsWith('.wikipedia.org')) {
+            return Response.json(['q', ['result'], ['description'], ['https://example.org/']])
+          }
+          return new Response('', { status: 503 })
+        },
+      })
+      assert.equal((await executor.execute('web_search', { query: 'q' })).ok, true)
+      assert.equal((await executor.execute('web_fetch', { url: 'https://example.org/' })).ok, true)
+      assert.equal(requests.length, 4)
+      assert.equal(requests[0][0].searchParams.get('mkt'), market)
+      assert.equal(requests[2][0].hostname, wiki + '.wikipedia.org')
+      assert.ok(requests.every(([, header]) => header.startsWith(market)))
+    }
+  })
+
   it('blocks loopback, private IPv4/IPv6, and .local hosts while allowing public hosts', () => {
     assert.equal(isBlockedWebHost('localhost'), true)
     assert.equal(isBlockedWebHost('127.0.0.1'), true)

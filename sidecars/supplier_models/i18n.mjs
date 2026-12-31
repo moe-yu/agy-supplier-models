@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { EN, EN_DIAGNOSTICS } from './i18n-en.mjs'
 import { VI, VI_DIAGNOSTICS } from './i18n-vi.mjs'
 
@@ -29,10 +30,14 @@ export function defaultLocalConfigPath() {
 }
 
 export function readPreferredLocale(configPath = defaultLocalConfigPath()) {
-  try {
-    const locale = JSON.parse(readFileSync(configPath, 'utf8'))?.locale
-    return typeof locale === 'string' ? locale : ''
-  } catch { return '' }
+  const setting = (file, key) => {
+    try { return normalizePreferredLocale(JSON.parse(readFileSync(file, 'utf8'))?.[key]) }
+    catch { return '' }
+  }
+  const local = setting(configPath, 'locale')
+  if (local) return local
+  const folder = dirname(configPath instanceof URL ? fileURLToPath(configPath) : configPath)
+  return setting(join(folder, '..', 'agy-powertools', 'settings.json'), 'language')
 }
 
 // Serialized into the panel and injected renderer: keep this factory self-contained.

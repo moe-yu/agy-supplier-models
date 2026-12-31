@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createContext, runInContext } from 'node:vm'
 import { it } from 'node:test'
 import { createLocale, readPreferredLocale, renderSupplierRuntime } from '../i18n.mjs'
@@ -33,7 +35,8 @@ function loadPanel(preference, browserLanguage, savedUiLang = '') {
   const context = createContext({ document, window: {}, navigator: { language: browserLanguage }, localStorage, location: { search: '' }, URLSearchParams })
   runInContext(script, context)
   const makeToolsRow = runInContext('makeToolsRow', context)
-  return { html, document, nodes, makeToolsRow }
+  const makeCallTimeoutRow = runInContext('makeCallTimeoutRow', context)
+  return { html, document, nodes, makeToolsRow, makeCallTimeoutRow }
 }
 
 it('preserves exact upstream Simplified Chinese headings and controls as default fallback', () => {
@@ -64,6 +67,15 @@ it('renders English UI automatically when browser or config locale is en', () =>
   assert.equal(loadPanel(undefined, 'zh-CN', 'en').document.documentElement.lang, 'en')
 })
 
+it('displays the saved call budget in seconds with localized bounds', () => {
+  const { makeCallTimeoutRow } = loadPanel('en')
+  const row = makeCallTimeoutRow(123456)
+  assert.equal(row.children[0].textContent, 'Review timeout (seconds)')
+  const input = row.children[2].children[0]
+  assert.deepEqual([input.min, input.max, input.value], ['5', '300', '123.456'])
+  assert.equal(makeCallTimeoutRow().children[2].children[0].value, '150')
+})
+
 it('renders all three direct-tool modes in each locale with hover hints and marks the selected mode', () => {
   const modes = ['off', 'web_readonly', 'full']
   const cases = [
@@ -80,6 +92,23 @@ it('renders all three direct-tool modes in each locale with hover hints and mark
       assert.deepEqual(buttons.map(button => button.className), modes.map((_, i) => i === index ? 'seg-btn active' : 'seg-btn'))
     }
   }
+})
+
+it('uses a supported supplier locale before the Powertools language and falls back to the browser (#23)', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-locale-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const local = join(root, 'agy-supplier-models', 'config.json')
+  const shared = join(root, 'agy-powertools', 'settings.json')
+  await mkdir(join(root, 'agy-supplier-models'))
+  await mkdir(join(root, 'agy-powertools'))
+  await writeFile(shared, JSON.stringify({ language: 'en-US' }))
+  assert.equal(readPreferredLocale(local), 'en')
+  await writeFile(local, JSON.stringify({ locale: 'vi-VN' }))
+  assert.equal(readPreferredLocale(local), 'vi')
+  await writeFile(local, JSON.stringify({ locale: 'unknown' }))
+  assert.equal(readPreferredLocale(local), 'en')
+  await writeFile(shared, 'bad json')
+  assert.equal(createLocale(readPreferredLocale(local), 'vi-VN').locale, 'vi')
 })
 
 it('uses the saved locale before the browser, and falls back safely', async () => {

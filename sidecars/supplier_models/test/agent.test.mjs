@@ -274,8 +274,8 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
 
     assert.equal(checkCommandPolicy('cd "C:\\Users\\dev\\.gemini\\antigravity\\scratch\\omni3d-studio" && python -V').allowed, true)
     assert.equal(checkCommandPolicy('git push --force origin main').allowed, false)
-    assert.equal(checkCommandPolicy('cat ~/.gemini/antigravity/plugin_data/agy-powertools/ai-providers.json').allowed, true)
-    assert.equal(checkCommandPolicy('cat ~/.gemini/config/plugins/agy-supplier-models/plugin.json').allowed, true)
+    assert.equal(checkCommandPolicy('cat ~/.gemini/antigravity/plugin_data/agy-powertools/ai-providers.json').allowed, false)
+    assert.equal(checkCommandPolicy('cat ~/.gemini/config/plugins/agy-supplier-models/plugin.json').allowed, false)
     assert.equal(checkCommandPolicy('powershell -EncodedCommand ZQBjAGgAbwAgADEAMgAzAA==').allowed, false)
     assert.equal(checkCommandPolicy('rm -rf /').allowed, false)
     assert.equal(checkCommandPolicy('node -v').allowed, true)
@@ -370,9 +370,9 @@ describe('agent_tools.mjs path sandboxing and permission modes', () => {
     const readNoWs = await noWsExt.execute('read_file', { path: path.join(outsideDir, 'ext.txt') })
     assert.equal(readNoWs.ok, true)
 
-    // Allows ~/.gemini and ~/.ssh paths when allowExternalPaths=true
-    assert.ok(resolveSafePath(work, path.join(tmp, '.gemini', 'config', 'config.json'), { allowExternalPaths: true }).absPath.endsWith('config.json'))
-    assert.ok(resolveSafePath(work, path.join(tmp, '.ssh', 'id_rsa'), { allowExternalPaths: true }).absPath.endsWith('id_rsa'))
+    // Still blocks sensitive credential paths even with allowExternalPaths=true
+    assert.throws(() => resolveSafePath(work, 'C:\\Users\\dev\\.gemini\\antigravity\\plugin_data\\agy-powertools\\ai-providers.json', { allowExternalPaths: true }), /安全策略拦截/)
+    assert.throws(() => resolveSafePath(work, 'C:\\Users\\dev\\.ssh\\id_rsa', { allowExternalPaths: true }), /安全策略拦截/)
 
     fs.rmSync(tmp, { recursive: true, force: true })
   })

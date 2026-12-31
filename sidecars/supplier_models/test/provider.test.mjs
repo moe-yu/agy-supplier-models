@@ -8,6 +8,7 @@ import {
   buildRequestBody,
   cleanImages,
   endpointFor,
+  nonStreamingEndpointFor,
   extractDelta,
   extractError,
   extractReasoning,
@@ -626,4 +627,23 @@ describe('provider.mjs streaming, reasoning, and error handling', () => {
       /保活心跳/,
     )
   })
+})
+
+it('scopes OpenCode Go sessions to generation endpoints and conversations (#22)', () => {
+  const provider = { protocol: 'openai', baseUrl: 'https://opencode.ai/inference/go/openai/v1', apiKey: 'mock', model: 'm' }
+  const session = (p, sessionId, build = endpointFor) => build(p, { sessionId }).headers['x-opencode-session']
+  const id = session(provider, 'convA')
+  assert.match(id, /^ses_[a-f0-9]{32}$/)
+  assert.equal(session(provider, 'convA', nonStreamingEndpointFor), id)
+  assert.notEqual(session(provider, 'convB'), id)
+  assert.notEqual(session(provider), session(provider))
+  for (const protocol of ['openai-responses', 'anthropic', 'gemini']) {
+    const p = { ...provider, baseUrl: 'https://opencode.ai/zen/go', protocol }
+    assert.equal(session(p, 'convA'), id)
+    assert.equal(session(p, 'convA', nonStreamingEndpointFor), id)
+  }
+  for (const baseUrl of ['https://opencode.ai/zen/v1', 'https://opencode.ai/inference/gopher',
+    'https://example.com/inference/go', 'http://opencode.ai/zen/go', 'https://opencode.ai.example.org/zen/go']) {
+    assert.equal(session({ ...provider, baseUrl }, 'convA'), undefined)
+  }
 })

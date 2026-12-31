@@ -1,5 +1,19 @@
 # 供应商模型直连
 
+> **Community companion extension for [agy-powertools](https://github.com/WhiteBr1ck/agy-powertools)** — reuses Powertools' custom provider settings (`ai-providers.json`) to expose third-party supplier models inside Antigravity's native model selector, with hybrid multi-model blind review and tool-use subagents. Listed in the upstream README's community extensions section. Independently maintained by [@holoiallo](https://github.com/holoiallo); not an official agy-powertools or Antigravity project.
+>
+> **社区伴生扩展**：为 [agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) 而作，复用其自定义供应商配置（`ai-providers.json`），把第三方供应商模型直连进 Antigravity 原生模型选择列表，支持多模型盲评与子 Agent 工具循环。已被上游 README「社区伴生扩展」收录。本仓库由 [@holoiallo](https://github.com/holoiallo) 独立维护，非 agy-powertools 或 Antigravity 官方项目。MIT licensed.
+
+## Maintenance / 维护
+
+Maintained independently by [@holoiallo](https://github.com/holoiallo), with compatibility updates following agy-powertools and Antigravity changes. Feedback is welcome via [Issues](https://github.com/holoiallo/agy-supplier-models/issues); please include your Antigravity and Powertools versions and reproduction steps. The project has published 5 releases so far, with contributions from external contributors.
+
+由 [@holoiallo](https://github.com/holoiallo) 独立维护，跟随 agy-powertools 与 Antigravity 更新做兼容。欢迎通过 [Issues](https://github.com/holoiallo/agy-supplier-models/issues) 反馈，请附 Antigravity 与 Powertools 版本及复现步骤。本项目已发布 5 个 release，并有外部贡献者参与。
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
 把 Powertools 中已经配置的自定义供应商模型（WorkBuddy、百度搭子等）直接注入 Antigravity 聊天框的原生模型选择列表，并在模型选择面板与右侧统一控制台内提供**混合协作双开关**、**模型健康探测与冷却自动降级**以及 **MCP 第三方子 Agent 工具循环**。
 
 ## 安装
@@ -51,7 +65,9 @@ git clone https://github.com/holoiallo/agy-supplier-models.git "$HOME/.gemini/co
 
 ## 多语言（简体中文 / English / Tiếng Việt）
 
-插件默认跟随客户端/Powertools 界面语言自动切换（支持 `zh-CN`、`en`、`vi`，其他语言回退简体中文），也可在 `~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json` 中手动固定：
+插件列表和侧边栏入口显示 **Supplier Models**，两个内置技能也使用英文说明。[插件清单](https://antigravity.google/schemas/v1/plugin.json)的名称和描述字段只接受单个字符串。聊天选择器和控制台界面支持 `zh-CN`、`en`、`vi`。
+
+界面优先使用本插件的 `locale`，其次读取 `agy-powertools/settings.json` 的 `language`，再尝试页面保存的语言和浏览器语言，最后回退到简体中文。可在 `~/.gemini/antigravity/plugin_data/agy-supplier-models/config.json` 中固定语言，例如
 
 ```json
 {
@@ -71,6 +87,11 @@ git clone https://github.com/holoiallo/agy-supplier-models.git "$HOME/.gemini/co
   - 支持 MCP `notifications/progress` 实时工具轮次进度推送；
   - 返回 `filesModified` 与紧凑 `fileDiffs` 摘要；
   - 开启 `allowCommands: true` 后会经过 `checkCommandPolicy` 安全闸门、剥离敏感环境变量并写入 `command-audit.jsonl` 审计日志。
+
+### 超时与长任务
+
+- `supplier_ask` 和 `supplier_parallel` 的每个模型默认有 150 秒，自动降级共用这段时间。控制台「交叉复核超时（秒）」可设 5–300 秒，对应 `mix-settings.json` 中的 `callTimeoutMs`（毫秒）。单次请求的 `timeoutMs` 优先。同步调用仍受宿主时限约束，建议不超过 150 秒。并发盲评可用 `quorum` 提前返回。
+- `supplier_agent_run` 和 `supplier_agent_continue` 默认超时 150 秒。预计超过两分钟时，用 `supplier_agent_start` 启动后台任务（默认 300 秒，流式空闲时间最多 165 秒）。每次 `supplier_agent_wait` 默认等待 150 秒，收到 `stillRunningIds` 后继续等待这些会话即可，无需重新启动任务。
 
 ## 统一控制台（右侧面板）
 
@@ -92,7 +113,7 @@ git clone https://github.com/holoiallo/agy-supplier-models.git "$HOME/.gemini/co
 - `excludeSharedIds`: 字符串数组，按供应商 `id` 屏蔽指定的共享供应商；
 - `excludeRefs`: 字符串数组（格式 `providerId::model`），隐藏指定的模型条目（若某供应商下所有模型均被排除，则不展示该分组）。
 
-可在插件自己的 `config.json` 中添加 `"locale": "en"`、`"locale": "vi"` 或 `"locale": "zh-CN"`，在下次启动 sidecar 时生效。未配置或不支持的值会跟随界面语言；不支持的界面语言回退到简体中文。不影响搜索区域、模型提示词或已保存的对话。
+可在插件自己的 `config.json` 中添加 `"locale": "en"`、`"locale": "vi"` 或 `"locale": "zh-CN"`，在下次启动 sidecar 时生效。未配置或不支持的值会跟随界面语言；不支持的界面语言回退到简体中文。搜索市场、网页请求的语言偏好和维基百科回退站点会跟随当前语言，搜索引擎仍可能返回其他语言的内容。
 
 在 `sidecars/supplier_models` 目录执行自动化测试：
 

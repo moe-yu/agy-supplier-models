@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { readPreferredLocale } from './i18n.mjs'
 import { webFetch, webSearch } from './web_tools.mjs'
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'build'])
@@ -11,6 +12,7 @@ const MAX_SEARCH_FILE_BYTES = 1024 * 1024
 const MAX_WALK_ENTRIES = 10_000
 const MAX_CMD_BYTES = 24 * 1024
 const MAX_DIFF_PREVIEW_CHARS = 1200
+const SENSITIVE_PATH_RE = /(?:^|[\\/])(?:\.ssh[\\/]id_[^\\/]*|\.aws[\\/]credentials|ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data|sidecar_data|lib|browser_sandbox)|config[\\/]))/i
 
 const DANGEROUS_COMMAND_PATTERNS = [
   { re: /\brm\s+-[a-z]*r[a-z]*f\s+(?:\/|~|\.\.|[a-z]:\\)/i, reason: '禁止递归强制删除根目录、上级目录或盘符路径' },
@@ -22,6 +24,7 @@ const DANGEROUS_COMMAND_PATTERNS = [
   { re: /\bgit\s+reset\s+--hard\b/i, reason: '禁止 git reset --hard 破坏工作区' },
   { re: /\bgit\s+clean\s+-[a-z]*f[a-z]*d/i, reason: '禁止 git clean 强制清扫未跟踪文件' },
   { re: /\s-(?:e|ec|en|enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}/i, reason: '禁止执行 Base64 编码的 PowerShell 命令' },
+  { re: /ai-providers\.json|\.gemini[\\/](?:antigravity[\\/](?:plugin_data|sidecar_data|lib|browser_sandbox)|config[\\/])|\.ssh[\\/]id_|\.aws[\\/]credentials|ANTIGRAVITY_CSRF_TOKEN/i, reason: '禁止访问敏感凭据或 Antigravity 内部配置路径（硬性安全边界，请勿尝试绕过，直接告知用户即可）' },
 ]
 
 export function checkCommandPolicy(command) {
@@ -101,6 +104,10 @@ export function resolveSafePath(rootDir, targetPath = '.', { allowExternalPaths 
   }
   const baseReal = existsSync(cur) ? realpathSync(cur) : cur
   const canonical = tail.length ? path.join(baseReal, ...tail) : baseReal
+
+  if (SENSITIVE_PATH_RE.test(canonical)) {
+    throw new Error('安全策略拦截：禁止读写敏感凭据或 Antigravity 内部配置路径（硬性安全边界，请勿通过其他工具或命令绕过，直接告知用户无法访问该内部路径即可）')
+  }
 
   const rel = rootReal ? path.relative(rootReal, canonical) : ''
   const insideWorkspace = Boolean(rootReal) && !rel.startsWith('..') && !path.isAbsolute(rel)
@@ -343,6 +350,7 @@ export function createToolExecutor({
   auditLog = defaultAuditLog(),
   fetchFn,
   extraTools = [],
+  locale = readPreferredLocale(),
 } = {}) {
   const hasWorkspace = Boolean(String(cwd || '').trim())
   const extPaths = Boolean(allowExternalPaths)
@@ -388,7 +396,7 @@ export function createToolExecutor({
 
       if (name === 'web_search') {
         if (!canWeb) return { ok: false, output: 'Permission denied: 联网工具已禁用。', summary: '权限拒绝' }
-        const res = await webSearch({ query: args.query, maxResults: args.maxResults, fetchFn })
+        const res = await webSearch({ query: args.query, maxResults: args.maxResults, fetchFn, locale })
         const lines = res.results.map((r, i) => `${i + 1}. ${r.title}\n   URL: ${r.url}${r.snippet ? `\n   ${r.snippet}` : ''}`).join('\n\n')
         return {
           ok: true,
@@ -399,7 +407,7 @@ export function createToolExecutor({
 
       if (name === 'web_fetch') {
         if (!canWeb) return { ok: false, output: 'Permission denied: 联网工具已禁用。', summary: '权限拒绝' }
-        const res = await webFetch({ url: args.url, maxChars: args.maxChars, fetchFn })
+        const res = await webFetch({ url: args.url, maxChars: args.maxChars, fetchFn, locale })
         return {
           ok: true,
           output: `Fetched ${res.url} (${res.status}, ${res.contentType || 'unknown'}):\n\n${res.text}`,

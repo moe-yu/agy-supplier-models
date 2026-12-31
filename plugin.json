@@ -1,13 +1,13 @@
 {
   "name": "agy-supplier-models",
-  "displayName": "供应商模型直连",
+  "displayName": "Supplier Models",
   "version": "1.7.6",
-  "description": "把 WorkBuddy、百度搭子等自定义供应商模型直接加入 Antigravity 聊天框，支持一键开关多模型并发盲评混合与蜂群模式混合启用第三方模型，由主力模型自主调度协作。",
+  "description": "Chat with your configured providers in Antigravity, compare independent reviews and delegate tasks to supplier agents.",
   "logo": "assets/logo.svg",
   "author": { "name": "YG" },
   "suggestedPrompts": [
-    "打开模型选择列表，选用供应商模型回答",
-    "用混合 Orchestrator 模式拆解任务，并发调度多个第三方模型在隔离 worktree 中协作完成",
-    "用 supplier_parallel 让多个第三方模型交叉评审当前代码"
+    "Open the model picker and choose a supplier model for this chat.",
+    "Use hybrid orchestration to split the task across supplier agents in isolated worktrees.",
+    "Use supplier_parallel to get independent reviews of the current code."
   ]
 }

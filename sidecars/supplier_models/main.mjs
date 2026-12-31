@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { getAgentSession, listAgentSessions, mergeSupplierAgentWorktree } from './agent.mjs'
 import { loadHealthStore, resetHealth } from './health.mjs'
 import { createSupplierInjector } from './injector.mjs'
-import { loadMixConfig, pickMixConfigPatch, saveHostMixConfig, saveMixConfig, syncExecutorRuleFile } from './mix_settings.mjs'
+import { defaultCallTimeoutMs, loadMixConfig, pickMixConfigPatch, saveHostMixConfig, saveMixConfig, syncExecutorRuleFile } from './mix_settings.mjs'
 import { loadCatalog, probeModel, publicCatalog } from './provider.mjs'
 import { parseSshRemoteUri, pushConfigToRemoteHost } from './ssh_sync.mjs'
 import { localeExpression, readPreferredLocale } from './i18n.mjs'
@@ -244,6 +244,35 @@ function makeMaxTurnsRow(currentMax) {
     seg.appendChild(b)
   }
   wrap.append(left, seg)
+  return wrap
+}
+function makeCallTimeoutRow(ms) {
+  const wrap = el('div', 'ws-wrap')
+  const label = el('label', 'sw-title', t("交叉复核超时（秒）"))
+  label.htmlFor = 'callTimeout'
+  wrap.append(label, el('div', 'muted', t("范围 5–300 秒。同步调用建议不超过 150 秒。")))
+  const row = el('div', 'ws-row')
+  const input = el('input', 'ws-input')
+  input.id = 'callTimeout'
+  input.type = 'number'
+  input.min = '5'
+  input.max = '300'
+  input.step = '0.001'
+  input.required = true
+  input.value = String((ms ?? ${defaultCallTimeoutMs()}) / 1000)
+  const save = el('button', 'btn', t("保存"))
+  save.type = 'button'
+  save.addEventListener('click', async () => {
+    if (!input.reportValidity()) return
+    save.disabled = true
+    try {
+      await postApi('/api/mix', { callTimeoutMs: Math.round(input.valueAsNumber * 1000) })
+      await tick(true)
+    } catch (e) { document.getElementById('probeNote').textContent = t("更新失败：") + e.message }
+    finally { save.disabled = false }
+  })
+  row.append(input, save)
+  wrap.appendChild(row)
   return wrap
 }
 function makeWorkspaceRow(defaultWs) {
@@ -566,6 +595,7 @@ async function tick(force = false) {
         makeSwitch('chatEnableMcp', t("直连外部 MCP"), t("外接模型直连时自动桥接本机与其他插件 MCP"), mix.chatEnableMcp !== false),
         makeToolsRow(mix.chatToolsMode || 'web_readonly'),
         makeMaxTurnsRow(mix.maxChatToolTurns === -1 ? -1 : (mix.maxChatToolTurns || 30)),
+        makeCallTimeoutRow(mix.callTimeoutMs),
         makeWorkspaceRow(mix.defaultWorkspace || ''),
       ]
       const shortRef = r => String(r || '').split('::').slice(1).join('::') || String(r || '')

@@ -394,7 +394,7 @@ function buildChatSystem(baseSystem, executor, { hasSubagents = false, mcpServer
       : 'You have read-only workspace inspection tools (`list_dir`, `find_files`, `search_files`, `read_file`) inside this workspace.')
   }
   if (executor.allowExternalPaths) {
-    parts.push('Full host filesystem access (Turbo mode) is enabled: in addition to the current workspace, you may read/write/edit/delete files and list/search directories anywhere on this computer using absolute paths.')
+    parts.push('Full host filesystem access (Turbo mode) is enabled: in addition to the current workspace, you may read/write/edit/delete files and list/search directories anywhere on this computer using absolute paths. However, internal Antigravity config/credential paths (~/.gemini/config, ~/.gemini/antigravity, ~/.ssh, ~/.aws) are hard-blocked by security policy—if blocked, do NOT retry with other tools or shell commands; inform the user directly.')
   } else if (!executor.hasWorkspace) {
     parts.push('No workspace folder is currently bound, so local file/command tools are unavailable; tell the user to open a project folder in Antigravity or set a default workspace in the Supplier Models Console to enable local read/write tools.')
   }
@@ -817,6 +817,7 @@ export function createSupplierInjector({
       if (toolsMode === 'off') {
         try {
           await streamCompletion({
+            sessionId: convId,
             ref,
             messages,
             system: baseSystem,
@@ -832,6 +833,7 @@ export function createSupplierInjector({
           if (hasImages && !answer && isImagesUnsupportedError(err?.message || err)) {
             pushDelta(`> ${noticeText('当前模型不支持图片输入，已自动回退为纯文本回答。')}\n\n`)
             await streamCompletion({
+              sessionId: convId,
               ref,
               messages: textOnlyMessages(),
               system: baseSystem,
@@ -899,6 +901,7 @@ export function createSupplierInjector({
         let executor = null
         try {
           executor = createToolExecutor({
+            locale: reqLocale.locale,
             cwd,
             mode: toolsMode === 'full' ? 'workspace_write' : 'read_only',
             allowCommands: toolsMode === 'full',
@@ -909,7 +912,7 @@ export function createSupplierInjector({
             extraTools,
           })
         } catch {
-          executor = createToolExecutor({ cwd: '', mode: 'read_only', allowCommands: false, allowWeb: true, allowExternalPaths: false, redact, auditLog, extraTools })
+          executor = createToolExecutor({ locale: reqLocale.locale, cwd: '', mode: 'read_only', allowCommands: false, allowWeb: true, allowExternalPaths: false, redact, auditLog, extraTools })
         }
 
         if (toolsMode === 'full' && !executor.hasWorkspace && !executor.allowExternalPaths) {
@@ -962,6 +965,7 @@ export function createSupplierInjector({
           let res
           try {
             res = await streamTurnWithTools({
+              sessionId: convId,
               ref: provider,
               messages: protocolMessages,
               system: retryEmpty
@@ -988,6 +992,7 @@ export function createSupplierInjector({
             if (turn === 1 && !answer && isToolsUnsupportedError(err?.message || err)) {
               const fallbackMsgs = imagesStripped ? textOnlyMessages() : messages
               await streamCompletion({
+                sessionId: convId,
                 ref,
                 messages: fallbackMsgs,
                 system: baseSystem,
@@ -1070,6 +1075,7 @@ export function createSupplierInjector({
           const needWrapSep = answer.length > 0
           try {
             await streamTurnWithTools({
+              sessionId: convId,
               ref: provider,
               messages: protocolMessages,
               system: `${systemPrompt}\n\n[Tool call round limit (${isUnlimited ? 'repeat-guard' : maxChatToolTurns}) reached for this turn. Do NOT call any more tools. Summarize your findings and completed work clearly, and briefly list what remains if the user asks to continue.]`,

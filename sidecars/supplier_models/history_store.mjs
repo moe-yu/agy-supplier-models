@@ -179,7 +179,7 @@ export function saveUiState(patch = {}, uiStatePath = defaultUiStatePath()) {
     if (CONV_ID_RE.test(convId) && typeof patch.selectedRef === 'string') {
       const ref = patch.selectedRef.trim()
       delete cur.selections[convId]
-      if (ref) cur.selections[convId] = ref
+      cur.selections[convId] = ref // An empty ref is an explicit native choice.
       const keys = Object.keys(cur.selections)
       if (keys.length > MAX_PERSISTED_CONVS) {
         for (const oldKey of keys.slice(0, keys.length - MAX_PERSISTED_CONVS)) delete cur.selections[oldKey]

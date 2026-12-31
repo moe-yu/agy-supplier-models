@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -232,7 +233,21 @@ function originPathname(baseUrl) {
   }
 }
 
-export function endpointFor(provider) {
+const anonymousSessionKey = randomBytes(32)
+
+function openCodeHeaders(url, provider, sessionId) {
+  const target = new URL(url)
+  if (target.origin !== 'https://opencode.ai'
+    || !/^\/(?:inference|zen)\/go\//i.test(target.pathname)
+    || !/(?:\/chat\/completions|\/responses|\/messages|:(?:streamGenerateContent|generateContent))$/i.test(target.pathname)) return {}
+  const id = String(sessionId || '').trim()
+  const token = id
+    ? createHmac('sha256', provider.apiKey || anonymousSessionKey).update('agy-supplier-models\0' + id).digest('hex').slice(0, 32)
+    : randomBytes(16).toString('hex')
+  return { 'x-opencode-session': 'ses_' + token }
+}
+
+export function endpointFor(provider, { sessionId = '' } = {}) {
   const baseUrl = String(provider.baseUrl || '').replace(/\/+$/, '')
   let url = ''
   if (provider.protocol === 'openai') {
@@ -254,6 +269,7 @@ export function endpointFor(provider) {
   return {
     url,
     headers: {
+      ...openCodeHeaders(url, provider, sessionId),
       'content-type': 'application/json',
       accept: 'text/event-stream',
       ...(provider.apiKey ? (
@@ -608,6 +624,7 @@ function createThinkSplitter(emitReasoning, emitDelta) {
 
 export async function streamCompletion({
   ref,
+  sessionId = '',
   messages,
   system,
   reasoning = '',
@@ -621,7 +638,7 @@ export async function streamCompletion({
   providers = loadCatalog(),
 }) {
   const provider = findModel(ref, providers)
-  const { url, headers } = endpointFor(provider)
+  const { url, headers } = endpointFor(provider, { sessionId })
   const startedAt = Date.now()
   const res = await fetch(url, {
     method: 'POST',
@@ -768,8 +785,8 @@ export function redactText(text, providers = loadCatalog()) {
   return out
 }
 
-export function nonStreamingEndpointFor(provider) {
-  const ep = endpointFor(provider)
+export function nonStreamingEndpointFor(provider, options = {}) {
+  const ep = endpointFor(provider, options)
   let url = ep.url
   if (provider.protocol === 'gemini') {
     url = url
@@ -807,6 +824,7 @@ function safeParseArgs(raw) {
 
 export async function completeTurn({
   ref,
+  sessionId = '',
   messages,
   system = '',
   reasoning = '',
@@ -815,7 +833,7 @@ export async function completeTurn({
   providers = loadCatalog(),
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
-  const { url, headers } = nonStreamingEndpointFor(provider)
+  const { url, headers } = nonStreamingEndpointFor(provider, { sessionId })
   const body = turnBodyFor(provider, messages, system, reasoning, tools, false)
 
   const res = await fetch(url, {
@@ -987,6 +1005,7 @@ function parseTurnJson(provider, data, providers) {
 
 export async function streamTurnWithTools({
   ref,
+  sessionId = '',
   messages,
   system = '',
   reasoning = '',
@@ -1003,7 +1022,7 @@ export async function streamTurnWithTools({
   providers = loadCatalog(),
 }) {
   const provider = typeof ref === 'object' && ref?.protocol ? ref : resolveModelRef(ref, providers)
-  const { url, headers } = endpointFor(provider)
+  const { url, headers } = endpointFor(provider, { sessionId })
   const body = turnBodyFor(provider, messages, system, reasoning, tools, true)
   const startedAt = Date.now()
 

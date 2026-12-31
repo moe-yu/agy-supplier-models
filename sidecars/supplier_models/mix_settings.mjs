@@ -5,6 +5,15 @@ import { fileURLToPath } from 'node:url'
 import { loadHealthStore } from './health.mjs'
 import { loadCatalog, publicCatalog } from './provider.mjs'
 
+export const DEFAULT_SYNC_TIMEOUT_MS = 150_000
+
+export function resolveCallTimeout(value, fallback = DEFAULT_SYNC_TIMEOUT_MS) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.max(5000, Math.min(300_000, Math.floor(value)))
+}
+
+const LONG_TASK_GUIDANCE = '预计超过 2 分钟的任务优先使用 `supplier_agent_start`，再分段调用 `supplier_agent_wait`（每次不超过 150000 毫秒，例如 `timeoutMs: 150000`），对 stillRunningIds 继续等待。并发盲评可设置 quorum 达标早停。'
+
 export function defaultExecutorRulePath() {
   return process.env.AGY_SUPPLIER_RULE_FILE
     || resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'rules', 'AGENTS.md')
@@ -25,7 +34,7 @@ export function buildExecutorRuleMarkdown(mixCfg) {
     '',
     '执行规范：',
     `1. 对于需要扫描目录、阅读多个文件、检索代码、编写/修改代码或运行命令的任务，由你负责规划拆解与最终审核，并**主动优先**通过 MCP 服务 \`agy-supplier-models_supplier_models\` 的 \`supplier_agent_run\`（或多个独立子任务并发用 \`supplier_agent_start\` + \`supplier_agent_wait\` + \`supplier_agent_merge\`）将具体执行委派给 \`ref: "${ref}"\`（只读查看/调研传 \`mode: "read_only"\`，修改代码传 \`mode: "workspace_write"\`，不传 \`cwd\` 默认跟随当前工作区${reasoningArg}）。`,
-    '   - 预计可能超过 2 分钟的任务（如多文件扫描、深度分析、重构），优先使用 `supplier_agent_start` 异步启动，再用 `supplier_agent_wait` 分段等待。每次 wait 传 `timeoutMs: 150000` 或更小的值，未完成则继续 wait，以避开 Antigravity 宿主 180 秒同步 MCP 超时上限。',
+    LONG_TASK_GUIDANCE,
     '2. 简单事实问答、纯文字对话或单步闲聊可直接回答，无需强行委派。',
     '3. 若该模型冷却或调用失败，可先调 `supplier_list_models` 换用其他健康模型或回退原生工具，并在回复中简要说明。',
     '4. 防套娃：若当前环境无 `agy-supplier-models_supplier_models` MCP 工具或本身已处于受委派子任务，请直接完成本职工作。',
@@ -174,11 +183,17 @@ export function clampChatToolTurns(raw) {
   return Math.max(1, Math.min(MAX_CHAT_TOOL_TURNS_CEILING, Math.floor(n)))
 }
 
+// Share the effective timeout across tool calls, the control panel and policy text.
+export function defaultCallTimeoutMs(config) {
+  return clampCallTimeoutMs(config?.callTimeoutMs) ||
+    clampCallTimeoutMs(process.env.AGY_SUPPLIER_CALL_TIMEOUT_MS) || DEFAULT_SYNC_TIMEOUT_MS
+}
+
 export function clampCallTimeoutMs(raw) {
   if (raw === undefined || raw === null || raw === '') return 0
   const n = Number(raw)
   if (!Number.isFinite(n) || n <= 0) return 0
-  return Math.max(5000, Math.min(300_000, Math.floor(n)))
+  return resolveCallTimeout(n)
 }
 
 function cleanRefList(raw) {
@@ -306,12 +321,13 @@ export function buildMixPolicyMessage(mixConfig, catalog = loadCatalog(), health
     ...(manualOnlyRefs.length ? [`仅手动点名可用（已移出自动调度）：${manualOnlyRefs.join(', ')}`] : []),
     '',
     '自主协作规则：',
+    LONG_TASK_GUIDANCE,
   ]
 
   if (cfg.blindReviewMix) {
     lines.push(
       '1. 【并发盲评混合启用】面对复杂架构设计、Code Review、疑难排障、多方案权衡、高风险改动或对比评审类请求时，请主动从中挑选 2–3 个互补的第三方模型，调用 `supplier_parallel` 并发盲评（或 `supplier_ask` 专项对照），交叉去重后由你做最终裁决并落盘。简单事实问答或单行机械操作无需强行触发。',
-      '  - `supplier_parallel` / `supplier_ask` 默认超时已调至 165 秒（在宿主 180 秒 MCP 限制内），调用重推理模型时可在 `supplier_parallel` 中设置 `quorum` 达标早停。',
+      `  - \`supplier_parallel\` / \`supplier_ask\` 当前默认超时为 ${defaultCallTimeoutMs(cfg) / 1000} 秒，同步调用建议不超过 150 秒。`,
     )
     if (validBlind.length) {
       lines.push(

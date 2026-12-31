@@ -124,7 +124,7 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
               res.writeHead(200, { 'content-type': 'application/json' })
               res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'Too slow' } }] }))
             }
-          }, 450)
+          }, parsed.messages.some(m => m.content === 'wait twice') ? 1800 : 450)
           return
         }
         if (parsed.model === 'orch-worker') {
@@ -464,6 +464,22 @@ describe('mcp.mjs stdio MCP server end-to-end (v1.5.0)', () => {
     })).result.content[0].text)
     assert.equal(cancelRes.ok, true)
     assert.equal(cancelRes.status, 'cancelled')
+  })
+
+  it('returns stillRunningIds before the async task deadline and allows another wait (#26)', async () => {
+    const call = async (name, args) => JSON.parse((await client.request('tools/call', {
+      name, arguments: args,
+    })).result.content[0].text)
+    const { sessionId } = await call('supplier_agent_start', {
+      ref: 'mock2::slow-model', task: 'wait twice', autoFallback: false,
+    })
+    const sessionIds = [sessionId]
+    const partial = await call('supplier_agent_wait', { sessionIds, timeoutMs: 1000 })
+    assert.deepEqual(partial.stillRunningIds, sessionIds)
+    assert.equal(partial.timedOut, true)
+    const done = await call('supplier_agent_wait', { sessionIds })
+    assert.equal(done.completedAll, true)
+    assert.equal(done.results[0].status, 'completed')
   })
 
   it('boots via portable mcp_config.json command/args with PLUGIN_ROOT', async () => {

@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { buildMixPolicyMessage, loadMixConfig, normalizeMixConfig, pickMixConfigPatch, saveMixConfig, syncExecutorRuleFile } from '../mix_settings.mjs'
+import { buildExecutorRuleMarkdown, buildMixPolicyMessage, normalizeMixConfig, pickMixConfigPatch, resolveCallTimeout, loadMixConfig, saveMixConfig, syncExecutorRuleFile } from '../mix_settings.mjs'
 
 const HOOK_PATH = fileURLToPath(new URL('../../../hooks/mix_policy_hook.mjs', import.meta.url))
 
@@ -49,6 +49,20 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     assert.deepEqual(pickMixConfigPatch({ callTimeoutMs: undefined }), {})
   })
 
+  it('clamps call budgets and keeps per-call overrides separate from the saved default (#26)', t => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mix-time-'))
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+    const store = path.join(tmp, 'mix.json')
+    assert.equal(resolveCallTimeout(undefined, loadMixConfig(store).callTimeoutMs), 150000)
+    for (const [value, expected] of [[1, 5000], [160123, 160123], [400000, 300000], ['invalid', 150000]]) {
+      saveMixConfig(pickMixConfigPatch({ callTimeoutMs: value }), store)
+      saveMixConfig({ swarmMix: true }, store)
+      const saved = loadMixConfig(store)
+      assert.equal(resolveCallTimeout(undefined, saved.callTimeoutMs), expected)
+      assert.equal(resolveCallTimeout(12000, saved.callTimeoutMs), 12000)
+    }
+  })
+
   it('persists mix config and builds redacted autonomous policy directives', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mix-'))
     const store = path.join(tmp, 'mix-settings.json')
@@ -68,9 +82,13 @@ describe('mix_settings.mjs and PreInvocation mix_policy_hook.mjs', () => {
     const msg = buildMixPolicyMessage(saved, catalog)
     assert.match(msg, /glm-5\.3/)
     assert.match(msg, /supplier_parallel/)
-    assert.match(msg, /165 秒/)
+    assert.match(msg, /同步调用建议不超过 150 秒/)
+    assert.match(buildMixPolicyMessage({ ...saved, callTimeoutMs: 42_000 }, catalog), /默认超时为 42 秒/)
     assert.match(msg, /quorum/)
     assert.match(msg, /自行判断/)
+    for (const policy of [msg, buildExecutorRuleMarkdown({ orchestratorExecutor: 'p1::glm-5.3' })]) {
+      assert.match(policy, /supplier_agent_start.*supplier_agent_wait.*150000.*stillRunningIds.*quorum/)
+    }
     assert.equal(msg.includes('sk-never-leak'), false)
 
     fs.rmSync(tmp, { recursive: true, force: true })

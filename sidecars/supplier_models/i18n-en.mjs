@@ -54,6 +54,8 @@ export const EN = {
   "复杂任务自动找其他模型一起把关": "Auto-invoke other models to double-check complex tasks",
   "失败": "Failed",
   "工具调用 · {0} 次 ({1})": "Tool calls · {0} ({1})",
+  "交叉复核超时（秒）": "Review timeout (seconds)",
+  "范围 5–300 秒。同步调用建议不超过 150 秒。": "Range 5–300 seconds. Use up to 150 seconds for synchronous calls.",
   "工具轮次上限": "Tool Round Limit",
   "工作目录": "Workspace",
   "已停止": "Stopped",

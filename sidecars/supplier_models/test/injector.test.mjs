@@ -648,6 +648,8 @@ describe('injector.mjs CDP orchestration and main.mjs Web UI safety', () => {
     saveUiState({ conversationId: 'conv-disk-1', selectedRef: 'p1::m1', lastSelection: 'p1::m1', reasoningRef: 'p1::m1', reasoning: 'high' }, uiFile)
     const ui = loadUiState(uiFile)
     assert.equal(ui.selections['conv-disk-1'], 'p1::m1')
+    saveUiState({ conversationId: 'native', selectedRef: '' }, uiFile)
+    assert.equal(loadUiState(uiFile).selections.native, '')
     assert.equal(ui.reasoning['p1::m1'], 'high')
 
     evalLog.length = 0
